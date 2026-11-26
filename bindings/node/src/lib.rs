@@ -51,13 +51,19 @@ impl NativeAgentPool {
     }
 
     #[napi]
-    pub fn close(&self, drain: Option<bool>) -> Result<AsyncTask<ClosePoolTask>> {
+    pub fn close(
+        &self,
+        drain: Option<bool>,
+        force: Option<bool>,
+    ) -> Result<AsyncTask<ClosePoolTask>> {
         let pool = self
             .pool
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        let mode = if drain.unwrap_or(true) {
+        let mode = if force.unwrap_or(false) {
+            ShutdownMode::Force
+        } else if drain.unwrap_or(true) {
             ShutdownMode::Drain
         } else {
             ShutdownMode::CancelPending
@@ -182,14 +188,31 @@ impl NativeSessionLease {
     }
 
     #[napi]
-    pub fn finish(&self) -> Result<AsyncTask<FinishLeaseTask>> {
+    pub fn reset(&self) -> Result<AsyncTask<ResetLeaseTask>> {
         let lease = self
             .lease
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .ok_or_else(|| Error::from_reason("session lease is not ready, busy, or finished"))?;
-        Ok(AsyncTask::new(FinishLeaseTask { lease: Some(lease) }))
+        Ok(AsyncTask::new(ResetLeaseTask {
+            lease: Some(lease),
+            storage: Arc::clone(&self.lease),
+        }))
+    }
+
+    #[napi]
+    pub fn finish(&self, reset: Option<bool>) -> Result<AsyncTask<FinishLeaseTask>> {
+        let lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| Error::from_reason("session lease is not ready, busy, or finished"))?;
+        Ok(AsyncTask::new(FinishLeaseTask {
+            lease: Some(lease),
+            reset: reset.unwrap_or(false),
+        }))
     }
 }
 
@@ -256,8 +279,37 @@ impl Task for AskLeaseTask {
     }
 }
 
+pub struct ResetLeaseTask {
+    lease: Option<RuntimeLease>,
+    storage: Arc<Mutex<Option<RuntimeLease>>>,
+}
+
+impl Task for ResetLeaseTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let mut lease = self
+            .lease
+            .take()
+            .ok_or_else(|| Error::from_reason("session lease was already consumed"))?;
+        let outcome = lease.reset();
+        *self
+            .storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(lease);
+        outcome.map_err(|error| Error::from_reason(error.to_string()))?;
+        Ok(true)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
 pub struct FinishLeaseTask {
     lease: Option<RuntimeLease>,
+    reset: bool,
 }
 
 impl Task for FinishLeaseTask {
@@ -265,11 +317,16 @@ impl Task for FinishLeaseTask {
     type JsValue = bool;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        self.lease
+        let lease = self
+            .lease
             .take()
-            .ok_or_else(|| Error::from_reason("session lease was already consumed"))?
-            .finish()
-            .map_err(|error| Error::from_reason(error.to_string()))?;
+            .ok_or_else(|| Error::from_reason("session lease was already consumed"))?;
+        if self.reset {
+            lease.finish_and_reset()
+        } else {
+            lease.finish()
+        }
+        .map_err(|error| Error::from_reason(error.to_string()))?;
         Ok(true)
     }
 

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use agentpools::{ActivitySink, AgentBackend, AgentPool, AgentSession, CancellationToken};
 use agentpools_acp::{
     AcpAgentOptions, AcpBackend, AcpConfig, AcpError, AcpPoolOptions, AcpPrompt, AcpResponse,
-    AcpSession,
+    AcpSession, SharedAcpBackend, SharedAcpSession, shared_process_profile_mismatch,
 };
 pub use agentpools_codex::{
     CodexBackend, CodexConfig, CodexError, CodexPrompt, CodexResponse, CodexSession,
@@ -51,6 +51,8 @@ impl RuntimePrompt {
 pub struct RuntimeResponse {
     pub text: String,
     pub stop_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
 }
 
 impl From<AcpResponse> for RuntimeResponse {
@@ -58,6 +60,7 @@ impl From<AcpResponse> for RuntimeResponse {
         Self {
             text: response.text,
             stop_reason: response.stop_reason,
+            usage: response.usage,
         }
     }
 }
@@ -67,6 +70,7 @@ impl From<CodexResponse> for RuntimeResponse {
         Self {
             text: response.text,
             stop_reason: response.stop_reason,
+            usage: None,
         }
     }
 }
@@ -278,12 +282,14 @@ impl NativeConfig {
 
 pub enum RuntimeConfig {
     Acp(AcpConfig),
+    SharedAcp(SharedAcpBackend, AcpConfig),
     Native(NativeConfig),
     SharedCodex(SharedCodexBackend, CodexConfig),
 }
 
 pub enum RuntimeSession {
     Acp(AcpSession),
+    SharedAcp(SharedAcpSession),
     Codex(CodexSession),
     SharedCodex(SharedCodexSession),
     Pi(PiSession),
@@ -304,6 +310,10 @@ impl AgentBackend for RuntimeBackend {
             RuntimeConfig::Acp(config) => AcpBackend
                 .open(config)
                 .map(RuntimeSession::Acp)
+                .map_err(RuntimeError::Acp),
+            RuntimeConfig::SharedAcp(backend, config) => backend
+                .open(config)
+                .map(RuntimeSession::SharedAcp)
                 .map_err(RuntimeError::Acp),
             RuntimeConfig::Native(config) => match config.kind {
                 NativeKind::CodexAppServer => {
@@ -333,6 +343,17 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
                 .run(
                     AcpPrompt {
                         content: request.content,
+                        activity: request.activity,
+                    },
+                    cancellation,
+                )
+                .map(RuntimeResponse::from)
+                .map_err(RuntimeError::Acp),
+            Self::SharedAcp(session) => session
+                .run(
+                    AcpPrompt {
+                        content: request.content,
+                        activity: request.activity,
                     },
                     cancellation,
                 )
@@ -365,6 +386,7 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
     fn close(&mut self) -> Result<(), RuntimeError> {
         match self {
             Self::Acp(session) => session.close().map_err(RuntimeError::Acp),
+            Self::SharedAcp(session) => session.close().map_err(RuntimeError::Acp),
             Self::Codex(session) => session.close().map_err(RuntimeError::from),
             Self::SharedCodex(session) => session.close().map_err(RuntimeError::from),
             Self::Pi(session) => session.process.close(),
@@ -374,6 +396,7 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
     fn can_retry_after(&self, error: &RuntimeError) -> bool {
         match (self, error) {
             (Self::Acp(session), RuntimeError::Acp(error)) => session.can_retry_after(error),
+            (Self::SharedAcp(session), RuntimeError::Acp(error)) => session.can_retry_after(error),
             (_, RuntimeError::UnsupportedPrompt) => true,
             (Self::Codex(_), RuntimeError::Remote(_)) => true,
             (Self::SharedCodex(_), RuntimeError::Remote(_)) => true,
@@ -514,6 +537,7 @@ impl PiSession {
                 return Ok(RuntimeResponse {
                     text: answer,
                     stop_reason,
+                    usage: None,
                 });
             }
         }
@@ -680,7 +704,14 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
             } else {
                 None
             };
-            let mut agents = Vec::with_capacity(options.agents.len());
+            let shared_acp = if options.shared_process {
+                Some(SharedAcpBackend::new())
+            } else {
+                None
+            };
+            let mut acp_indices: Vec<usize> = Vec::new();
+            let mut acp_configs: Vec<AcpConfig> = Vec::new();
+            let mut slots: Vec<Option<RuntimeConfig>> = Vec::with_capacity(options.agents.len());
             for (index, mut value) in options.agents.into_iter().enumerate() {
                 let runtime = value
                     .get("runtime")
@@ -691,7 +722,7 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
                     .as_object_mut()
                     .ok_or_else(|| format!("agent {index}: expected an object"))?
                     .remove("runtime");
-                let config = match runtime.as_str() {
+                match runtime.as_str() {
                     "acp" => {
                         if let Some(mcp) = value.get("mcpServers") {
                             let parsed = parse_mcp_servers(mcp)
@@ -702,11 +733,16 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
                         }
                         let agent: AcpAgentOptions = serde_json::from_value(value)
                             .map_err(|error| format!("agent {index}: {error}"))?;
-                        RuntimeConfig::Acp(
-                            agent
-                                .into_config(index)
-                                .map_err(|error| error.to_string())?,
-                        )
+                        let acp_config = agent
+                            .into_config(index)
+                            .map_err(|error| error.to_string())?;
+                        if shared_acp.is_some() {
+                            acp_indices.push(index);
+                            acp_configs.push(acp_config);
+                            slots.push(None);
+                        } else {
+                            slots.push(Some(RuntimeConfig::Acp(acp_config)));
+                        }
                     }
                     "codexAppServer" => {
                         let agent: NativeAgentOptions = serde_json::from_value(value)
@@ -714,28 +750,42 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
                         let native_config = agent
                             .into_config(NativeKind::CodexAppServer)
                             .map_err(|error| format!("agent {index}: {error}"))?;
-                        if let Some(shared) = &shared_codex {
+                        let config = if let Some(shared) = &shared_codex {
                             RuntimeConfig::SharedCodex(
                                 shared.clone(),
                                 native_config.to_codex_config(),
                             )
                         } else {
                             RuntimeConfig::Native(native_config)
-                        }
+                        };
+                        slots.push(Some(config));
                     }
                     "piRpc" => {
                         let agent: NativeAgentOptions = serde_json::from_value(value)
                             .map_err(|error| format!("agent {index}: {error}"))?;
-                        RuntimeConfig::Native(
+                        slots.push(Some(RuntimeConfig::Native(
                             agent
                                 .into_config(NativeKind::PiRpc)
                                 .map_err(|error| format!("agent {index}: {error}"))?,
-                        )
+                        )));
                     }
                     _ => return Err(format!("agent {index}: unsupported runtime {runtime}")),
-                };
-                agents.push(config);
+                }
             }
+            if let Some(shared) = &shared_acp
+                && !acp_configs.is_empty()
+            {
+                if let Some(bad) = shared_process_profile_mismatch(&acp_configs) {
+                    return Err(format!(
+                        "agent {}: shared ACP sessions must use the same process, auth, and client capability settings",
+                        acp_indices[bad]
+                    ));
+                }
+                for (index, acp_config) in acp_indices.into_iter().zip(acp_configs) {
+                    slots[index] = Some(RuntimeConfig::SharedAcp(shared.clone(), acp_config));
+                }
+            }
+            let agents: Vec<RuntimeConfig> = slots.into_iter().flatten().collect();
             (agents, options.max_queued)
         }
         _ => return Err(format!("unsupported apiVersion {version}; expected 1 or 2")),

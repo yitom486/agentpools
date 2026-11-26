@@ -13,7 +13,11 @@ pub(crate) enum LeaseCommand<B: AgentBackend> {
         cancellation: CancellationToken,
         result: mpsc::Sender<Result<B::Response, TaskError<B::Error>>>,
     },
+    Reset {
+        completed: mpsc::Sender<Option<B::Error>>,
+    },
     Release {
+        reset: bool,
         completed: Option<mpsc::Sender<()>>,
     },
 }
@@ -118,12 +122,41 @@ impl<B: AgentBackend> SessionLease<B> {
         result.recv().unwrap_or(Err(TaskError::WorkerStopped))
     }
 
+    /// Close the worker's cached session so the next `ask` opens a fresh session.
+    /// Any close error from the prior session is returned.
+    pub fn reset(&mut self) -> Result<(), AcquireError<B::Error>> {
+        let commands = self.commands.as_ref().ok_or(AcquireError::WorkerStopped)?;
+        let (sender, completed) = mpsc::channel();
+        commands
+            .send(LeaseCommand::Reset { completed: sender })
+            .map_err(|_| AcquireError::WorkerStopped)?;
+        match completed.recv() {
+            Ok(Some(err)) => Err(AcquireError::Open(err)),
+            Ok(None) => Ok(()),
+            Err(_) => Err(AcquireError::WorkerStopped),
+        }
+    }
+
     /// Release the worker and wait until it becomes available to the queue.
     pub fn finish(mut self) -> Result<(), AcquireError<B::Error>> {
         let commands = self.commands.take().ok_or(AcquireError::WorkerStopped)?;
         let (sender, completed) = mpsc::channel();
         commands
             .send(LeaseCommand::Release {
+                reset: false,
+                completed: Some(sender),
+            })
+            .map_err(|_| AcquireError::WorkerStopped)?;
+        completed.recv().map_err(|_| AcquireError::WorkerStopped)
+    }
+
+    /// Release the worker and reset its cached session before returning it to the queue.
+    pub fn finish_and_reset(mut self) -> Result<(), AcquireError<B::Error>> {
+        let commands = self.commands.take().ok_or(AcquireError::WorkerStopped)?;
+        let (sender, completed) = mpsc::channel();
+        commands
+            .send(LeaseCommand::Release {
+                reset: true,
                 completed: Some(sender),
             })
             .map_err(|_| AcquireError::WorkerStopped)?;
@@ -134,7 +167,10 @@ impl<B: AgentBackend> SessionLease<B> {
 impl<B: AgentBackend> Drop for SessionLease<B> {
     fn drop(&mut self) {
         if let Some(commands) = self.commands.take() {
-            let _ = commands.send(LeaseCommand::Release { completed: None });
+            let _ = commands.send(LeaseCommand::Release {
+                reset: false,
+                completed: None,
+            });
         }
     }
 }

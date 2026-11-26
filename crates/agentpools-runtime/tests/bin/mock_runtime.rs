@@ -12,8 +12,11 @@ fn main() {
     let mode = std::env::args().nth(1).expect("mock mode");
     let mut count = 0;
     let mut thread_count = 0;
+    let mut acp_session_count = 0;
+    let acp_log = std::env::var("AGENTPOOLS_MOCK_LOG").ok();
     for line in io::stdin().lock().lines() {
-        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let raw_line = line.unwrap();
+        let message: Value = serde_json::from_str(&raw_line).unwrap();
         if mode == "codex" {
             match message["method"].as_str() {
                 Some("initialize") => emit(json!({"id":message["id"],"result":{}})),
@@ -71,6 +74,95 @@ fn main() {
                     emit(json!({"id":message["id"],"result":{}}));
                 }
                 _ => {}
+            }
+        } else if mode == "acp" {
+            if let Some(path) = &acp_log {
+                use std::fs::OpenOptions;
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap();
+                writeln!(file, "{raw_line}").unwrap();
+            }
+            let id = message["id"].clone();
+            match message["method"].as_str() {
+                Some("initialize") => emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "sessionCapabilities": { "close": {} } }
+                    }
+                })),
+                Some("session/new") => {
+                    acp_session_count += 1;
+                    emit(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": format!("acp-session-{acp_session_count}"),
+                            "configOptions": [
+                                { "id": "model", "currentValue": "default" },
+                                { "id": "reasoning_effort", "category": "thought_level", "currentValue": "medium" },
+                                { "id": "mode", "currentValue": "ask" }
+                            ]
+                        }
+                    }));
+                }
+                Some("session/set_config_option") => {
+                    let config_id = message["params"]["configId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let value = message["params"]["value"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    emit(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "configOptions": [{ "id": config_id, "currentValue": value }]
+                        }
+                    }));
+                }
+                Some("session/prompt") => {
+                    let session_id = message["params"]["sessionId"]
+                        .as_str()
+                        .unwrap_or("acp-session-1")
+                        .to_string();
+                    let text = message
+                        .pointer("/params/prompt/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    for update in [
+                        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}),
+                        json!({"sessionUpdate":"tool_call","title":"search_docs","status":"in_progress"}),
+                        json!({"sessionUpdate":"usage_update","usage":{"inputTokens":12,"outputTokens":7,"totalTokens":19}}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("mock:{text}")}}),
+                    ] {
+                        emit(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": { "sessionId": session_id, "update": update }
+                        }));
+                    }
+                    emit(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }));
+                }
+                Some("session/delete" | "session/close") => {
+                    emit(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                }
+                _ => {
+                    if !id.is_null() {
+                        emit(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                    }
+                }
             }
         } else if message["type"] == "get_state" {
             emit(

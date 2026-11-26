@@ -127,7 +127,7 @@ struct TracingSession {
 }
 
 enum TracedAcpSession {
-    PerWorker(AcpSession),
+    PerWorker(Box<AcpSession>),
     Shared(SharedAcpSession),
 }
 
@@ -184,7 +184,7 @@ impl AgentBackend for TracingBackend {
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
         let inner = match &self.shared_backend {
             Some(backend) => TracedAcpSession::Shared(backend.open(config)?),
-            None => TracedAcpSession::PerWorker(AcpBackend.open(config)?),
+            None => TracedAcpSession::PerWorker(Box::new(AcpBackend.open(config)?)),
         };
         if self.mode.is_codex() && inner.selected_model() != Some(MODEL) {
             return Err(AcpError::Protocol(

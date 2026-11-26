@@ -17,6 +17,8 @@ pub struct ActivityEvent {
     pub kind: &'static str,
     /// Native turn id when known.
     pub turn_id: Option<String>,
+    /// Optional concise detail describing the activity (e.g. update kind or tool title).
+    pub detail: Option<String>,
     /// Unix millis when recorded.
     pub at_ms: u64,
 }
@@ -26,11 +28,25 @@ impl ActivityEvent {
         Self {
             kind,
             turn_id,
+            detail: None,
             at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_millis() as u64)
                 .unwrap_or(0),
         }
+    }
+
+    pub fn with_detail(
+        kind: &'static str,
+        turn_id: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        let mut event = Self::new(kind, turn_id);
+        let detail = detail.into();
+        if !detail.is_empty() {
+            event.detail = Some(detail);
+        }
+        event
     }
 
     pub fn to_json_string(&self) -> String {
@@ -40,10 +56,19 @@ impl ActivityEvent {
             .map(json_escape)
             .map(|escaped| format!("\"{escaped}\""))
             .unwrap_or_else(|| "null".to_owned());
-        format!(
-            "{{\"kind\":\"{}\",\"turnId\":{},\"atMs\":{}}}",
-            self.kind, turn, self.at_ms
-        )
+        match self.detail.as_deref() {
+            Some(detail) => format!(
+                "{{\"kind\":\"{}\",\"turnId\":{},\"detail\":\"{}\",\"atMs\":{}}}",
+                self.kind,
+                turn,
+                json_escape(detail),
+                self.at_ms
+            ),
+            None => format!(
+                "{{\"kind\":\"{}\",\"turnId\":{},\"atMs\":{}}}",
+                self.kind, turn, self.at_ms
+            ),
+        }
     }
 }
 
@@ -76,6 +101,20 @@ pub fn record_activity(sink: &Option<ActivitySink>, kind: &'static str, turn_id:
         && let Ok(mut events) = sink.lock()
     {
         events.push(ActivityEvent::new(kind, turn_id));
+    }
+}
+
+/// Append a marker with optional detail; lock poisoning degrades to dropping the marker.
+pub fn record_activity_detail(
+    sink: &Option<ActivitySink>,
+    kind: &'static str,
+    turn_id: Option<String>,
+    detail: impl Into<String>,
+) {
+    if let Some(sink) = sink
+        && let Ok(mut events) = sink.lock()
+    {
+        events.push(ActivityEvent::with_detail(kind, turn_id, detail));
     }
 }
 

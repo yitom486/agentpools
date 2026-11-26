@@ -13,9 +13,9 @@ mod transport;
 pub use interop::{
     ACP_POOL_API_VERSION, AcpAgentOptions, AcpPoolBuildError, AcpPoolOptions, AcpTimeoutOptions,
 };
-pub use shared_process::{SharedAcpBackend, SharedAcpSession};
+pub use shared_process::{SharedAcpBackend, SharedAcpSession, shared_process_profile_mismatch};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -23,8 +23,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentpools::{AgentBackend, AgentSession, CancellationToken};
-use serde_json::{Value, json};
+use agentpools::{
+    ActivitySink, AgentBackend, AgentSession, CancellationToken, record_activity,
+    record_activity_detail,
+};
+use serde_json::{Map, Value, json};
 use transport::Transport;
 
 /// Client-side requests such as permission, filesystem, and terminal calls.
@@ -91,6 +94,10 @@ pub struct AcpConfig {
     /// Requested ACP model config option. The adapter verifies the selected
     /// value before returning a session, rather than silently using a default.
     pub model: Option<String>,
+    /// Requested ACP reasoning effort (`thought_level`, `reasoning_effort`, or `effort`).
+    pub effort: Option<String>,
+    /// Additional ACP `session/set_config_option` overrides (`configId -> value`).
+    pub config_options: BTreeMap<String, String>,
     /// Advertise only client-side capabilities actually implemented by
     /// `host_handler`. Defaults to `{}`, which exposes no host tools.
     pub client_capabilities: Value,
@@ -116,6 +123,8 @@ impl AcpConfig {
             mcp_servers: Vec::new(),
             auth_method: None,
             model: None,
+            effort: None,
+            config_options: BTreeMap::new(),
             client_capabilities: json!({}),
             host_handler: None,
             auto_approve_permissions: false,
@@ -183,13 +192,30 @@ impl std::error::Error for AcpError {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcpPrompt {
     pub content: Vec<Value>,
+    /// Cooperative activity sink for this ask; hosts drain it to prove liveness.
+    /// Never serialized: set by callers/runtimes in-process.
+    #[serde(skip)]
+    pub activity: Option<ActivitySink>,
 }
 
 impl AcpPrompt {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             content: vec![json!({ "type": "text", "text": text.into() })],
+            activity: None,
         }
+    }
+
+    pub fn from_content(content: Vec<Value>) -> Self {
+        Self {
+            content,
+            activity: None,
+        }
+    }
+
+    pub fn with_activity(mut self, activity: ActivitySink) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     /// Prepend a caller-provided feedback block for an explicit same-session
@@ -199,7 +225,10 @@ impl AcpPrompt {
         let mut content = Vec::with_capacity(self.content.len() + 1);
         content.push(json!({ "type": "text", "text": feedback.into() }));
         content.extend(self.content.iter().cloned());
-        Self { content }
+        Self {
+            content,
+            activity: self.activity.clone(),
+        }
     }
 }
 
@@ -208,6 +237,8 @@ impl AcpPrompt {
 pub struct AcpResponse {
     pub text: String,
     pub stop_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -236,6 +267,7 @@ pub struct AcpSession {
     close_timeout: Duration,
     next_id: u64,
     selected_model: Option<String>,
+    selected_effort: Option<String>,
     closed: bool,
 }
 
@@ -269,6 +301,7 @@ impl AcpSession {
             close_timeout: config.close_timeout,
             next_id: 1,
             selected_model: None,
+            selected_effort: None,
             closed: false,
         };
         let initialized = session.call(
@@ -314,27 +347,22 @@ impl AcpSession {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AcpError::Protocol("session/new omitted sessionId".into()))?
             .to_string();
-        session.selected_model = selected_model(&created).map(str::to_string);
-        if let Some(requested_model) = &config.model {
-            let response = session.call(
-                "session/set_config_option",
-                json!({
-                    "sessionId": session.session_id,
-                    "configId": "model",
-                    "value": requested_model
-                }),
-                config.handshake_timeout,
-            )?;
-            let actual = selected_model(&response).ok_or_else(|| {
-                AcpError::Protocol("model config response omitted selected model".into())
+        let session_id = session.session_id.clone();
+        let handshake_timeout = config.handshake_timeout;
+        let (selected_model, selected_effort) =
+            negotiate_session_options(config, &created, &mut |config_id, value| {
+                session.call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value
+                    }),
+                    handshake_timeout,
+                )
             })?;
-            if actual != requested_model {
-                return Err(AcpError::Protocol(format!(
-                    "requested model {requested_model}, Agent selected {actual}"
-                )));
-            }
-            session.selected_model = Some(actual.to_string());
-        }
+        session.selected_model = selected_model;
+        session.selected_effort = selected_effort;
         Ok(session)
     }
 
@@ -349,6 +377,10 @@ impl AcpSession {
 
     pub fn selected_model(&self) -> Option<&str> {
         self.selected_model.as_deref()
+    }
+
+    pub fn selected_effort(&self) -> Option<&str> {
+        self.selected_effort.as_deref()
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64, AcpError> {
@@ -441,15 +473,20 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for AcpSession {
             return Err(AcpError::Protocol("session already closed".into()));
         }
         if cancellation.is_cancelled() {
+            record_activity(
+                &request.activity,
+                "cancelled",
+                Some(self.session_id.clone()),
+            );
             return Err(AcpError::Cancelled);
         }
+        let mut observer = TurnObserver::new(self.session_id.clone(), request.activity);
         let id = self.send_request(
             "session/prompt",
             json!({ "sessionId": self.session_id, "prompt": request.content }),
         )?;
         let prompt_deadline = Instant::now() + self.prompt_timeout;
         let mut cancel_deadline = None;
-        let mut text = String::new();
         loop {
             if cancellation.is_cancelled() && cancel_deadline.is_none() {
                 self.cancel_prompt()?;
@@ -459,6 +496,7 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for AcpSession {
             let message = match self.receive_until(deadline, "prompt") {
                 Ok(message) => message,
                 Err(AcpError::Timeout(_)) if cancel_deadline.is_some() => {
+                    observer.record_cancelled();
                     return Err(AcpError::Cancelled);
                 }
                 Err(error) => return Err(error),
@@ -467,26 +505,12 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for AcpSession {
             if response_id(&message) == Some(id) {
                 let result = response_result(&message)?;
                 if cancel_deadline.is_some() {
+                    observer.record_cancelled();
                     return Err(AcpError::Cancelled);
                 }
-                if text.is_empty() {
-                    return Err(AcpError::NoOutput);
-                }
-                return Ok(AcpResponse {
-                    text,
-                    stop_reason: result
-                        .get("stopReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string(),
-                });
+                return observer.into_response(&result);
             }
-            if message.get("method").and_then(Value::as_str) == Some("session/update")
-                && message.pointer("/params/sessionId").and_then(Value::as_str)
-                    == Some(self.session_id.as_str())
-            {
-                append_text_update(&mut text, &message);
-            }
+            observer.observe_message(&message);
             self.handle_side_message(&message)?;
         }
     }
@@ -538,14 +562,232 @@ fn response_id(message: &Value) -> Option<u64> {
     message.get("id").and_then(Value::as_u64)
 }
 
-fn selected_model(response: &Value) -> Option<&str> {
+fn selected_config_value<'a>(response: &'a Value, id: &str) -> Option<&'a str> {
     response
         .get("configOptions")?
         .as_array()?
         .iter()
-        .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))?
+        .find(|option| option.get("id").and_then(Value::as_str) == Some(id))?
         .get("currentValue")?
         .as_str()
+}
+
+fn is_effort_config_id(id: &str) -> bool {
+    matches!(id, "thought_level" | "reasoning_effort" | "effort")
+}
+
+fn detect_effort_option(response: &Value) -> Option<(&str, Option<&str>)> {
+    let options = response.get("configOptions")?.as_array()?;
+    let matched = options
+        .iter()
+        .find(|opt| opt.get("category").and_then(Value::as_str) == Some("thought_level"))
+        .or_else(|| {
+            ["thought_level", "reasoning_effort", "effort"]
+                .iter()
+                .find_map(|id| {
+                    options
+                        .iter()
+                        .find(|opt| opt.get("id").and_then(Value::as_str) == Some(*id))
+                })
+        })?;
+    let id = matched.get("id").and_then(Value::as_str)?;
+    let current = matched.get("currentValue").and_then(Value::as_str);
+    Some((id, current))
+}
+
+/// Applies model, effort, and custom configOptions in cascade and strictly verifies
+/// every requested setting against the agent's reported `configOptions`.
+pub(crate) fn negotiate_session_options(
+    config: &AcpConfig,
+    created: &Value,
+    set_option: &mut dyn FnMut(&str, &str) -> Result<Value, AcpError>,
+) -> Result<(Option<String>, Option<String>), AcpError> {
+    let mut latest = created.clone();
+    let mut current_model = selected_config_value(&latest, "model").map(str::to_string);
+    if let Some(requested_model) = &config.model {
+        let response = set_option("model", requested_model)?;
+        let actual = selected_config_value(&response, "model").ok_or_else(|| {
+            AcpError::Protocol("model config response omitted selected model".into())
+        })?;
+        if actual != requested_model {
+            return Err(AcpError::Protocol(format!(
+                "requested model {requested_model}, Agent selected {actual}"
+            )));
+        }
+        current_model = Some(actual.to_string());
+        latest = response;
+    }
+
+    let mut current_effort =
+        detect_effort_option(&latest).and_then(|(_, value)| value.map(str::to_string));
+    if let Some(requested_effort) = &config.effort {
+        let effort_id = detect_effort_option(&latest)
+            .map(|(id, _)| id.to_string())
+            .unwrap_or_else(|| "reasoning_effort".to_string());
+        let response = set_option(&effort_id, requested_effort)?;
+        let actual = selected_config_value(&response, &effort_id)
+            .or_else(|| detect_effort_option(&response).and_then(|(_, val)| val))
+            .ok_or_else(|| {
+                AcpError::Protocol("effort config response omitted selected effort".into())
+            })?;
+        if actual != requested_effort {
+            return Err(AcpError::Protocol(format!(
+                "requested effort {requested_effort}, Agent selected {actual}"
+            )));
+        }
+        current_effort = Some(actual.to_string());
+    }
+
+    for (config_id, requested_value) in &config.config_options {
+        let response = set_option(config_id, requested_value)?;
+        let actual = selected_config_value(&response, config_id).ok_or_else(|| {
+            AcpError::Protocol(format!(
+                "config option {config_id} response omitted currentValue"
+            ))
+        })?;
+        if actual != requested_value {
+            return Err(AcpError::Protocol(format!(
+                "requested configOption {config_id}={requested_value}, Agent selected {actual}"
+            )));
+        }
+        if config_id == "model" {
+            current_model = Some(actual.to_string());
+        } else if is_effort_config_id(config_id)
+            || detect_effort_option(&response).is_some_and(|(id, _)| id == config_id)
+        {
+            current_effort = Some(actual.to_string());
+        }
+    }
+
+    Ok((current_model, current_effort))
+}
+
+pub(crate) struct TurnObserver {
+    session_id: String,
+    text: String,
+    usage: Option<Value>,
+    activity: Option<ActivitySink>,
+}
+
+impl TurnObserver {
+    pub(crate) fn new(session_id: String, activity: Option<ActivitySink>) -> Self {
+        record_activity(&activity, "turn_started", Some(session_id.clone()));
+        Self {
+            session_id,
+            text: String::new(),
+            usage: None,
+            activity,
+        }
+    }
+
+    pub(crate) fn record_cancelled(&self) {
+        record_activity(&self.activity, "cancelled", Some(self.session_id.clone()));
+    }
+
+    pub(crate) fn observe_message(&mut self, message: &Value) {
+        if message.get("method").and_then(Value::as_str) != Some("session/update")
+            || message.pointer("/params/sessionId").and_then(Value::as_str)
+                != Some(self.session_id.as_str())
+        {
+            return;
+        }
+        append_text_update(&mut self.text, message);
+        let update = &message["params"]["update"];
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        match kind {
+            Some("usage_update") => {
+                if let Some(usage) = extract_update_usage(update) {
+                    self.usage = Some(usage);
+                }
+                record_activity_detail(
+                    &self.activity,
+                    "activity",
+                    Some(self.session_id.clone()),
+                    "usage_update",
+                );
+            }
+            Some("agent_message_chunk" | "agent_message") => {
+                record_activity_detail(
+                    &self.activity,
+                    "activity",
+                    Some(self.session_id.clone()),
+                    "message_chunk",
+                );
+            }
+            Some("agent_thought_chunk") => {
+                record_activity_detail(
+                    &self.activity,
+                    "activity",
+                    Some(self.session_id.clone()),
+                    "thought",
+                );
+            }
+            Some(kind @ ("tool_call" | "tool_call_update")) => {
+                let detail = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|title| !title.is_empty())
+                    .map(|title| format!("{kind}: {title}"))
+                    .unwrap_or_else(|| kind.to_string());
+                record_activity_detail(
+                    &self.activity,
+                    "activity",
+                    Some(self.session_id.clone()),
+                    detail,
+                );
+            }
+            Some(other) => {
+                record_activity_detail(
+                    &self.activity,
+                    "activity",
+                    Some(self.session_id.clone()),
+                    other,
+                );
+            }
+            None => {
+                record_activity(&self.activity, "activity", Some(self.session_id.clone()));
+            }
+        }
+    }
+
+    pub(crate) fn into_response(self, result: &Value) -> Result<AcpResponse, AcpError> {
+        record_activity(&self.activity, "turn_ended", Some(self.session_id));
+        if self.text.is_empty() {
+            return Err(AcpError::NoOutput);
+        }
+        let usage = result
+            .get("usage")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .or(self.usage);
+        Ok(AcpResponse {
+            text: self.text,
+            stop_reason: result
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            usage,
+        })
+    }
+}
+
+fn extract_update_usage(update: &Value) -> Option<Value> {
+    if let Some(usage) = update.get("usage").filter(|value| !value.is_null()) {
+        return Some(usage.clone());
+    }
+    let object = update.as_object()?;
+    let mut map = Map::new();
+    for (key, value) in object {
+        if key != "sessionUpdate" && !value.is_null() {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
 }
 
 fn response_result(message: &Value) -> Result<Value, AcpError> {

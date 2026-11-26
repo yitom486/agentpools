@@ -12,6 +12,8 @@ export interface AcpAgentOptions {
   mcpServers?: unknown[]
   authMethod?: string | null
   model?: string | null
+  effort?: string | null
+  configOptions?: Record<string, string>
   timeouts?: AcpTimeouts
   inheritStderr?: boolean
   /** Answer permission requests without a user (opt-in). Default false (deny). */
@@ -25,8 +27,27 @@ export interface AcpPoolOptions {
   maxQueued?: number
 }
 
+export type AgentPromptContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string; uri?: string }
+  | { type: 'audio'; data: string; mimeType: string }
+  | {
+      type: 'resource_link'
+      uri: string
+      name: string
+      mimeType?: string
+      title?: string
+      description?: string
+      size?: number
+    }
+  | {
+      type: 'resource'
+      resource: { uri: string; mimeType?: string; text?: string; blob?: string }
+    }
+  | { type: string; [key: string]: unknown }
+
 export interface AgentPrompt {
-  content: unknown[]
+  content: AgentPromptContentBlock[]
 }
 
 export interface AcpPrompt extends AgentPrompt {}
@@ -34,6 +55,7 @@ export interface AcpPrompt extends AgentPrompt {}
 export interface AgentResponse {
   text: string
   stopReason: string
+  usage?: Record<string, unknown>
 }
 
 export interface AcpResponse extends AgentResponse {}
@@ -53,6 +75,7 @@ export interface ShutdownReport {
 export interface ActivityEvent {
   kind: 'turn_started' | 'activity' | 'turn_ended' | 'cancelled'
   turnId: string | null
+  detail?: string
   atMs: number
 }
 
@@ -63,14 +86,16 @@ export class SessionLease {
   cancel(): void
   /** Drain turn-activity markers recorded since the last call; never blocks. */
   drainEvents(): ActivityEvent[]
-  finish(): Promise<void>
+  /** Close this worker's cached session so the next ask opens a fresh one. */
+  reset(): Promise<void>
+  finish(options?: { reset?: boolean }): Promise<void>
 }
 
 export class AgentPool {
   constructor(options: AcpPoolOptions | MultiRuntimePoolOptions)
   acquire(agentIndex?: number): Promise<SessionLease>
   status(): PoolStatus
-  close(options?: { drain?: boolean }): Promise<ShutdownReport>
+  close(options?: { drain?: boolean; force?: boolean }): Promise<ShutdownReport>
 }
 
 export interface NativeTimeouts {

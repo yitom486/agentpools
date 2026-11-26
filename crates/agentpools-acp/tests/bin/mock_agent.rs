@@ -76,42 +76,128 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "mock-session".to_string()
                 };
+                let config_options = if scenario == "effort-cascade" {
+                    json!([
+                        {"id":"model","currentValue":selected_model},
+                        {"id":"thought_level","category":"thought_level","currentValue":"medium"}
+                    ])
+                } else if scenario == "effort-ignored" {
+                    json!([
+                        {"id":"model","currentValue":selected_model},
+                        {"id":"reasoning_effort","category":"thought_level","currentValue":"low"}
+                    ])
+                } else if scenario == "config-options" {
+                    json!([
+                        {"id":"model","currentValue":selected_model},
+                        {"id":"reasoning_effort","category":"thought_level","currentValue":"medium"},
+                        {"id":"mode","currentValue":"ask"}
+                    ])
+                } else {
+                    json!([{"id":"model","currentValue":selected_model}])
+                };
                 respond(
                     &mut output,
                     id,
                     json!({
                         "sessionId":session_id,
-                        "configOptions":[{"id":"model","currentValue":selected_model}]
+                        "configOptions":config_options
                     }),
                 )?;
             }
             "session/set_config_option" => {
-                if message["params"]["configId"] != "model" {
-                    send(
-                        &mut output,
-                        json!({
-                            "jsonrpc":"2.0", "id":id,
-                            "error":{"code":-32602,"message":"unsupported config option"}
-                        }),
-                    )?;
-                    continue;
-                }
-                selected_model = message["params"]["value"]
+                let config_id = message["params"]["configId"]
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                if scenario == "model-ignored" {
-                    selected_model = "mock-default".to_string();
+                let value = message["params"]["value"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                match config_id.as_str() {
+                    "model" => {
+                        selected_model = if scenario == "model-ignored" {
+                            "mock-default".to_string()
+                        } else {
+                            value
+                        };
+                        let config_options = if scenario == "effort-cascade" {
+                            json!([
+                                {"id":"model","currentValue":selected_model},
+                                {"id":"thought_level","category":"thought_level","currentValue":"medium"}
+                            ])
+                        } else {
+                            json!([{"id":"model","currentValue":selected_model}])
+                        };
+                        respond(&mut output, id, json!({ "configOptions": config_options }))?;
+                    }
+                    "thought_level" | "reasoning_effort" | "effort"
+                        if matches!(
+                            scenario.as_str(),
+                            "effort-cascade" | "effort-ignored" | "config-options"
+                        ) =>
+                    {
+                        let actual = if scenario == "effort-ignored" {
+                            "low".to_string()
+                        } else {
+                            value
+                        };
+                        respond(
+                            &mut output,
+                            id,
+                            json!({
+                                "configOptions":[
+                                    {"id":"model","currentValue":selected_model},
+                                    {"id":config_id,"category":"thought_level","currentValue":actual}
+                                ]
+                            }),
+                        )?;
+                    }
+                    "mode" if scenario == "config-options" => {
+                        respond(
+                            &mut output,
+                            id,
+                            json!({
+                                "configOptions":[
+                                    {"id":"model","currentValue":selected_model},
+                                    {"id":"mode","currentValue":value}
+                                ]
+                            }),
+                        )?;
+                    }
+                    _ => {
+                        send(
+                            &mut output,
+                            json!({
+                                "jsonrpc":"2.0", "id":id,
+                                "error":{"code":-32602,"message":"unsupported config option"}
+                            }),
+                        )?;
+                    }
                 }
-                respond(
-                    &mut output,
-                    id,
-                    json!({
-                        "configOptions":[{"id":"model","currentValue":selected_model}]
-                    }),
-                )?;
             }
             "session/prompt" => {
+                let prompt_session_id = message["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("mock-session")
+                    .to_string();
+                if scenario == "crash-once-with-stderr"
+                    && let Ok(marker) = std::env::var("AGENTPOOLS_MOCK_CRASH_MARKER")
+                    && !Path::new(&marker).exists()
+                {
+                    let _ = std::fs::write(&marker, "crashed");
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        io::stderr(),
+                        "FATAL_ACP_STDERR: simulated crash diagnostics"
+                    );
+                    let _ = io::stderr().flush();
+                    std::process::exit(42);
+                }
+                if scenario == "hang-prompt" {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    respond(&mut output, id, json!({"stopReason":"end_turn"}))?;
+                    continue;
+                }
                 if scenario == "shared-concurrency" {
                     let session_id = message["params"]["sessionId"]
                         .as_str()
@@ -172,6 +258,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .pointer("/params/prompt/0/text")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let image_count = message["params"]["prompt"]
+                    .as_array()
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| block["type"] == "image")
+                            .count()
+                    })
+                    .unwrap_or(0);
                 if scenario == "prompt-error"
                     || (scenario == "recover-on-feedback" && text == "initial")
                 {
@@ -189,12 +284,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 #[cfg(not(feature = "mcp-example"))]
                 let tool_result = text.to_string();
-                for fragment in ["mock:", tool_result.as_str()] {
+                if scenario == "rich-activity" {
+                    for update in [
+                        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}),
+                        json!({"sessionUpdate":"tool_call","title":"search_docs","status":"in_progress"}),
+                        json!({"sessionUpdate":"usage_update","usage":{"inputTokens":12,"outputTokens":7,"totalTokens":19}}),
+                    ] {
+                        send(
+                            &mut output,
+                            json!({
+                                "jsonrpc":"2.0", "method":"session/update",
+                                "params": {"sessionId":prompt_session_id, "update":update}
+                            }),
+                        )?;
+                    }
+                }
+                let final_result = if image_count > 0 {
+                    format!("{tool_result}+images={image_count}")
+                } else {
+                    tool_result
+                };
+                for fragment in ["mock:", final_result.as_str()] {
                     send(
                         &mut output,
                         json!({
                             "jsonrpc":"2.0", "method":"session/update",
-                            "params": {"sessionId":"mock-session", "update":{
+                            "params": {"sessionId":prompt_session_id, "update":{
                                 "sessionUpdate":"agent_message_chunk",
                                 "content":{"type":"text","text":fragment}
                             }}
@@ -208,7 +323,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "session/close" => {
                 respond(&mut output, id, json!({}))?;
-                if scenario != "shared-concurrency" {
+                if scenario != "shared-concurrency"
+                    && std::env::var("AGENTPOOLS_MOCK_MULTI_SESSION")
+                        .ok()
+                        .as_deref()
+                        != Some("1")
+                {
                     break;
                 }
             }

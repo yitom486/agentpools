@@ -209,6 +209,8 @@ fn language_config_builds_pool_and_forwards_mcp_servers_to_acp() {
             mcp_servers: mcp.clone(),
             auth_method: None,
             model: None,
+            effort: None,
+            config_options: BTreeMap::new(),
             timeouts: AcpTimeoutOptions {
                 handshake_ms: 2_000,
                 prompt_ms: 2_000,
@@ -544,4 +546,129 @@ fn injected_official_mcp_add_tool_is_called_through_mock_acp_agent() {
     assert_eq!(count_method(&messages, "session/new"), 1);
     assert_eq!(count_method(&messages, "session/prompt"), 2);
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn effort_cascade_and_config_options_are_negotiated_and_verified() {
+    let (mut config, path) = test_config("effort-cascade");
+    config.model = Some("gpt-5.4".into());
+    config.effort = Some("high".into());
+    let mut pool = pool(config);
+    let response = ask_once(&pool, AcpPrompt::text("hello effort")).unwrap();
+    assert_eq!(response.text, "mock:hello effort");
+    pool.shutdown(ShutdownMode::Drain);
+
+    let messages = log(&path);
+    let sets = messages
+        .iter()
+        .filter(|message| message["method"] == "session/set_config_option")
+        .map(|message| {
+            (
+                message["params"]["configId"].as_str().unwrap().to_owned(),
+                message["params"]["value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sets,
+        vec![
+            ("model".to_string(), "gpt-5.4".to_string()),
+            ("thought_level".to_string(), "high".to_string())
+        ]
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn ignored_effort_is_rejected_before_returning_session() {
+    let (mut config, path) = test_config("effort-ignored");
+    config.effort = Some("max".into());
+    let mut pool = pool(config);
+    let error = match pool.acquire() {
+        Ok(_) => panic!("expected effort mismatch to reject session"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, AcquireError::Open(_)), "got {error:?}");
+    assert!(error.to_string().contains("requested effort max"));
+    pool.shutdown(ShutdownMode::Drain);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn acp_and_shared_acp_capture_activity_details_usage_and_multimodal() {
+    use agentpools::{activity_sink, drain_activity};
+
+    let (mut config, path) = test_config("rich-activity");
+    config
+        .env
+        .insert("AGENTPOOLS_MOCK_MULTI_SESSION".into(), "1".into());
+    config.config_options.clear();
+    let backend = agentpools_acp::SharedAcpBackend::new();
+    let mut pool = AgentPool::with_agents(vec![(backend, config)], 4).unwrap();
+    let mut lease = pool.acquire().unwrap();
+    let sink = activity_sink();
+    let prompt = AcpPrompt::from_content(vec![
+        json!({"type":"text","text":"inspect"}),
+        json!({"type":"image","data":"AAAA","mimeType":"image/png"}),
+    ])
+    .with_activity(sink.clone());
+    let response = lease.ask(prompt).unwrap();
+    assert_eq!(response.text, "mock:inspect+images=1");
+    assert_eq!(
+        response.usage,
+        Some(json!({"inputTokens": 12, "outputTokens": 7, "totalTokens": 19}))
+    );
+
+    let events = drain_activity(&sink);
+    let details = events
+        .iter()
+        .filter_map(|event| event.detail.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(events.first().map(|event| event.kind), Some("turn_started"));
+    assert_eq!(events.last().map(|event| event.kind), Some("turn_ended"));
+    assert!(details.contains(&"thought"), "details: {details:?}");
+    assert!(
+        details.contains(&"tool_call: search_docs"),
+        "details: {details:?}"
+    );
+    assert!(details.contains(&"usage_update"), "details: {details:?}");
+    assert!(details.contains(&"message_chunk"), "details: {details:?}");
+
+    lease.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn shared_acp_crash_captures_stderr_and_auto_respawns() {
+    let (mut config, path) = test_config("crash-once-with-stderr");
+    let marker = path.with_extension("crash.marker");
+    let _ = fs::remove_file(&marker);
+    config
+        .env
+        .insert("AGENTPOOLS_MOCK_MULTI_SESSION".into(), "1".into());
+    config
+        .env
+        .insert("AGENTPOOLS_MOCK_CRASH_MARKER".into(), marker.clone().into());
+
+    let backend = agentpools_acp::SharedAcpBackend::new();
+    let mut pool = AgentPool::with_agents(vec![(backend, config)], 4).unwrap();
+    let mut lease = pool.acquire().unwrap();
+
+    // First turn crashes the shared process intentionally while writing stderr.
+    let err = lease.ask(AcpPrompt::text("trigger crash")).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("FATAL_ACP_STDERR: simulated crash diagnostics"),
+        "expected stderr tail in crash error, got: {msg}"
+    );
+
+    // Dead shared process is evicted and automatically respawned on next ask.
+    let recovered = lease.ask(AcpPrompt::text("after respawn")).unwrap();
+    assert_eq!(recovered.text, "mock:after respawn");
+
+    lease.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(marker);
 }

@@ -4,19 +4,20 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::ChildStdin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use agentpools::{AgentBackend, AgentSession, CancellationToken};
+use agentpools::{AgentBackend, AgentSession, CancellationToken, record_activity};
+use agentpools_transport::{ContainedChild, ProcessConfig, StderrTail, TransportError};
 use serde_json::{Value, json};
 
 use crate::{
-    AcpConfig, AcpError, AcpPrompt, AcpResponse, HostRequestHandler, append_text_update,
-    response_id, response_result, selected_model,
+    AcpConfig, AcpError, AcpPrompt, AcpResponse, HostRequestHandler, TurnObserver,
+    negotiate_session_options, response_id, response_result,
 };
 
 type Incoming = Result<Value, String>;
@@ -84,7 +85,7 @@ impl ProcessSignature {
     }
 }
 
-pub(crate) fn shared_process_profile_mismatch(configs: &[AcpConfig]) -> Option<usize> {
+pub fn shared_process_profile_mismatch(configs: &[AcpConfig]) -> Option<usize> {
     let first = configs.first()?;
     let signature = ProcessSignature::from_config(first);
     configs
@@ -106,9 +107,12 @@ impl SharedManager {
                 ));
             }
 
-            if let Some(process) = &state.process {
+            if let Some(process) = &state.process
+                && process.is_alive()
+            {
                 (Arc::clone(process), state.supports_close)
             } else {
+                state.process = None;
                 let process = SharedProcess::spawn(config)?;
                 let initialized = process.call(
                     "initialize",
@@ -190,42 +194,36 @@ impl SharedManager {
             handler: crate::permission_handler(config),
             prompt_timeout: config.prompt_timeout,
             close_timeout: config.close_timeout,
-            selected_model: selected_model(&created).map(str::to_string),
+            selected_model: None,
+            selected_effort: None,
             closed: false,
         };
 
-        if let Some(requested_model) = &config.model {
-            let result = session.call(
+        let target_session_id = session.session_id.clone();
+        let handshake_timeout = config.handshake_timeout;
+        let negotiated = negotiate_session_options(config, &created, &mut |config_id, value| {
+            session.call(
                 "session/set_config_option",
                 json!({
-                    "sessionId": session.session_id,
-                    "configId": "model",
-                    "value": requested_model
+                    "sessionId": target_session_id,
+                    "configId": config_id,
+                    "value": value
                 }),
-                config.handshake_timeout,
-                "set model",
+                handshake_timeout,
+                "set config option",
                 None,
                 &mut |_| {},
-            );
-            let response = match result {
-                Ok(response) => response,
-                Err(error) => {
-                    let _ = session.close();
-                    return Err(error);
-                }
-            };
-            let actual = selected_model(&response).ok_or_else(|| {
-                AcpError::Protocol("model config response omitted selected model".into())
-            })?;
-            if actual != requested_model {
-                let error = AcpError::Protocol(format!(
-                    "requested model {requested_model}, Agent selected {actual}"
-                ));
+            )
+        });
+        let (selected_model, selected_effort) = match negotiated {
+            Ok(values) => values,
+            Err(error) => {
                 let _ = session.close();
                 return Err(error);
             }
-            session.selected_model = Some(actual.to_string());
-        }
+        };
+        session.selected_model = selected_model;
+        session.selected_effort = selected_effort;
         Ok(session)
     }
 }
@@ -242,6 +240,7 @@ pub struct SharedAcpSession {
     prompt_timeout: Duration,
     close_timeout: Duration,
     selected_model: Option<String>,
+    selected_effort: Option<String>,
     closed: bool,
 }
 
@@ -257,6 +256,10 @@ impl SharedAcpSession {
 
     pub fn selected_model(&self) -> Option<&str> {
         self.selected_model.as_deref()
+    }
+
+    pub fn selected_effort(&self) -> Option<&str> {
+        self.selected_effort.as_deref()
     }
 
     fn call(
@@ -291,28 +294,30 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for SharedAcpSession {
             return Err(AcpError::Protocol("session already closed".into()));
         }
         if cancellation.is_cancelled() {
+            record_activity(
+                &request.activity,
+                "cancelled",
+                Some(self.session_id.clone()),
+            );
             return Err(AcpError::Cancelled);
         }
-        let mut text = String::new();
+        let mut observer = TurnObserver::new(self.session_id.clone(), request.activity);
         let result = self.call(
             "session/prompt",
             json!({ "sessionId": self.session_id, "prompt": request.content }),
             self.prompt_timeout,
             "prompt",
             Some(cancellation),
-            &mut |message| append_text_update(&mut text, message),
-        )?;
-        if text.is_empty() {
-            return Err(AcpError::NoOutput);
+            &mut |message| observer.observe_message(message),
+        );
+        match result {
+            Ok(result) => observer.into_response(&result),
+            Err(AcpError::Cancelled) => {
+                observer.record_cancelled();
+                Err(AcpError::Cancelled)
+            }
+            Err(error) => Err(error),
         }
-        Ok(AcpResponse {
-            text,
-            stop_reason: result
-                .get("stopReason")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-        })
     }
 
     fn close(&mut self) -> Result<(), AcpError> {
@@ -320,6 +325,10 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for SharedAcpSession {
             return Ok(());
         }
         self.closed = true;
+        if !self.process.is_alive() {
+            self.process.unregister_session(&self.session_id);
+            return Ok(());
+        }
         let delete_result = if self.ephemeral {
             let _ = self.call(
                 "session/delete",
@@ -362,8 +371,10 @@ impl Drop for SharedAcpSession {
 }
 
 struct SharedProcess {
-    child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
+    child: Mutex<ContainedChild>,
+    stderr: StderrTail,
+    alive: AtomicBool,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<Incoming>>>,
     sessions: Mutex<HashMap<String, Sender<Incoming>>>,
@@ -373,35 +384,31 @@ struct SharedProcess {
 
 impl SharedProcess {
     fn spawn(config: &AcpConfig) -> Result<Arc<Self>, AcpError> {
-        let mut command = Command::new(&config.program);
-        command
-            .args(&config.args)
-            .envs(&config.env)
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if config.inherit_stderr {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            });
-        let mut child = command.spawn().map_err(AcpError::Spawn)?;
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AcpError::Protocol("agent process has no stdin pipe".into()));
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AcpError::Protocol(
-                "agent process has no stdout pipe".into(),
-            ));
-        };
-        let process_id = child.id();
+        let mut process_config = ProcessConfig::new(&config.program, &config.cwd);
+        process_config.args = config.args.iter().map(Into::into).collect();
+        process_config.env = config
+            .env
+            .iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        process_config.inherit_stderr = config.inherit_stderr;
+        let mut child = ContainedChild::spawn(&process_config).map_err(|err| match err {
+            TransportError::Spawn(io) => AcpError::Spawn(io),
+            other => AcpError::Protocol(other.to_string()),
+        })?;
+        let stdin = child
+            .take_stdin()
+            .ok_or_else(|| AcpError::Protocol("agent process has no stdin pipe".into()))?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| AcpError::Protocol("agent process has no stdout pipe".into()))?;
+        let process_id = child.process_id();
+        let stderr = child.stderr_tail_handle();
         let process = Arc::new(Self {
-            child: Mutex::new(child),
             stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            stderr,
+            alive: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -418,6 +425,19 @@ impl SharedProcess {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(reader);
         Ok(process)
+    }
+
+    fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut child) = self.child.try_lock()
+            && !child.is_alive()
+        {
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     fn register_session(&self, session_id: &str) -> Result<Receiver<Incoming>, AcpError> {
@@ -565,8 +585,7 @@ impl Drop for SharedProcess {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        let _ =
-            agentpools_transport::terminate_child(&mut child, reader, Duration::from_millis(500));
+        let _ = child.terminate(reader, Duration::from_millis(500));
     }
 }
 
@@ -639,6 +658,11 @@ impl SharedProcess {
     }
 
     fn fail_all(&self, error: String) {
+        self.alive.store(false, Ordering::Release);
+        let error = match self.stderr.snapshot_settled(Duration::from_millis(50)) {
+            Some(stderr) => format!("{error}; stderr: {stderr}"),
+            None => error,
+        };
         let pending = std::mem::take(
             &mut *self
                 .pending

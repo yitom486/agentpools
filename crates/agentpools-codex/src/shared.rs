@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::ChildStdin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use agentpools::{ActivitySink, AgentBackend, AgentSession, CancellationToken, record_activity};
+use agentpools_transport::{ContainedChild, ProcessConfig, StderrTail, TransportError};
 use serde_json::{Value, json};
 
 use crate::{CodexConfig, CodexError, CodexPrompt, CodexResponse};
@@ -88,9 +89,12 @@ impl SharedCodexManager {
                 ));
             }
 
-            if let Some(process) = &state.process {
+            if let Some(process) = &state.process
+                && process.is_alive()
+            {
                 Arc::clone(process)
             } else {
+                state.process = None;
                 let process = SharedCodexProcess::spawn(config)?;
                 state.signature = Some(signature);
                 state.process = Some(Arc::clone(&process));
@@ -314,8 +318,10 @@ impl Drop for SharedCodexSession {
 }
 
 struct SharedCodexProcess {
-    child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
+    child: Mutex<ContainedChild>,
+    stderr: StderrTail,
+    alive: AtomicBool,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<Incoming>>>,
     sessions: Mutex<HashMap<String, Sender<Incoming>>>,
@@ -325,33 +331,33 @@ struct SharedCodexProcess {
 
 impl SharedCodexProcess {
     fn spawn(config: &CodexConfig) -> Result<Arc<Self>, CodexError> {
-        let mut command = Command::new(&config.program);
-        command
-            .args(&config.args)
-            .envs(&config.env)
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if config.inherit_stderr {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            });
+        let mut process_config = ProcessConfig::new(&config.program, &config.cwd);
+        process_config.args = config.args.iter().map(Into::into).collect();
+        process_config.env = config
+            .env
+            .iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        process_config.inherit_stderr = config.inherit_stderr;
 
-        let mut child = command.spawn().map_err(CodexError::Spawn)?;
+        let mut child = ContainedChild::spawn(&process_config).map_err(|err| match err {
+            TransportError::Spawn(io) => CodexError::Spawn(io),
+            other => CodexError::Protocol(other.to_string()),
+        })?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| CodexError::Protocol("child has no stdin pipe".into()))?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| CodexError::Protocol("child has no stdout pipe".into()))?;
 
-        let process_id = child.id();
+        let process_id = child.process_id();
+        let stderr = child.stderr_tail_handle();
         let process = Arc::new(Self {
-            child: Mutex::new(child),
             stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            stderr,
+            alive: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -383,6 +389,19 @@ impl SharedCodexProcess {
         process.send(&json!({"method": "initialized", "params": {}}))?;
 
         Ok(process)
+    }
+
+    fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut child) = self.child.try_lock()
+            && !child.is_alive()
+        {
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     fn register_session(&self, thread_id: &str) -> Result<Receiver<Incoming>, CodexError> {
@@ -502,6 +521,11 @@ impl SharedCodexProcess {
     }
 
     fn fail_all(&self, error: String) {
+        self.alive.store(false, Ordering::Release);
+        let error = match self.stderr.snapshot_settled(Duration::from_millis(50)) {
+            Some(stderr) => format!("{error}; stderr: {stderr}"),
+            None => error,
+        };
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         for (_, sender) in pending.drain() {
             let _ = sender.send(Err(error.clone()));
@@ -518,8 +542,7 @@ impl Drop for SharedCodexProcess {
     fn drop(&mut self) {
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let reader = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let _ =
-            agentpools_transport::terminate_child(&mut child, reader, Duration::from_millis(500));
+        let _ = child.terminate(reader, Duration::from_millis(500));
     }
 }
 

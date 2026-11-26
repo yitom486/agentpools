@@ -372,3 +372,164 @@ fn codex_ephemeral_flag_is_configurable() {
     lease.finish().unwrap();
     assert!(pool.shutdown(ShutdownMode::Drain).close_errors.is_empty());
 }
+
+#[test]
+fn shared_acp_multiplexes_sessions_across_workers_in_v2() {
+    let program = env!("CARGO_BIN_EXE_mock_runtime");
+    let cwd = std::env::current_dir().unwrap();
+    let log_path = std::env::temp_dir().join(format!(
+        "agentpools-runtime-shared-acp-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+
+    let options = json!({
+        "apiVersion": 2,
+        "sharedProcess": true,
+        "maxQueued": 4,
+        "agents": [
+            {
+                "runtime": "acp",
+                "program": program,
+                "args": ["acp"],
+                "cwd": cwd,
+                "env": {
+                    "AGENTPOOLS_MOCK_LOG": log_path
+                },
+                "model": "gpt-5.4",
+                "effort": "high",
+                "configOptions": { "mode": "code" }
+            },
+            {
+                "runtime": "acp",
+                "program": program,
+                "args": ["acp"],
+                "cwd": cwd,
+                "env": {
+                    "AGENTPOOLS_MOCK_LOG": log_path
+                },
+                "model": "gpt-5.4",
+                "effort": "medium",
+                "configOptions": { "mode": "ask" }
+            }
+        ]
+    });
+    let mut pool = build_pool(&options.to_string()).unwrap();
+    let mut w1 = pool.acquire_to(0).unwrap();
+    let mut w2 = pool.acquire_to(1).unwrap();
+    assert_eq!(pool.status().active, 2);
+
+    assert_eq!(
+        w1.ask(RuntimePrompt::text("worker-1")).unwrap().text,
+        "mock:worker-1"
+    );
+    assert_eq!(
+        w2.ask(RuntimePrompt::text("worker-2")).unwrap().text,
+        "mock:worker-2"
+    );
+
+    w1.finish().unwrap();
+    w2.finish().unwrap();
+    assert!(
+        pool.shutdown(agentpools::ShutdownMode::Drain)
+            .close_errors
+            .is_empty()
+    );
+
+    let log_lines = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    // Shared ACP process must initialize once while opening 2 sessions!
+    assert_eq!(
+        log_lines
+            .iter()
+            .filter(|msg| msg["method"] == "initialize")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log_lines
+            .iter()
+            .filter(|msg| msg["method"] == "session/new")
+            .count(),
+        2
+    );
+    let _ = std::fs::remove_file(log_path);
+}
+
+#[test]
+fn shared_acp_v2_rejects_mismatched_profiles_upfront() {
+    let program = env!("CARGO_BIN_EXE_mock_runtime");
+    let cwd = std::env::current_dir().unwrap();
+    let options = json!({
+        "apiVersion": 2,
+        "sharedProcess": true,
+        "agents": [
+            { "runtime": "acp", "program": program, "cwd": cwd, "args": ["acp", "--a"] },
+            { "runtime": "acp", "program": program, "cwd": cwd, "args": ["acp", "--b"] }
+        ]
+    });
+    let err = build_pool(&options.to_string()).err().unwrap();
+    assert!(
+        err.contains("agent 1: shared ACP sessions must use the same process"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn shared_acp_v2_forwards_activity_details_and_usage() {
+    use agentpools::{activity_sink, drain_activity};
+
+    let program = env!("CARGO_BIN_EXE_mock_runtime");
+    let cwd = std::env::current_dir().unwrap();
+    let log_path = std::env::temp_dir().join(format!(
+        "agentpools-runtime-shared-acp-usage-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+
+    let options = json!({
+        "apiVersion": 2,
+        "sharedProcess": true,
+        "agents": [
+            {
+                "runtime": "acp",
+                "program": program,
+                "args": ["acp"],
+                "cwd": cwd,
+                "env": {
+                    "AGENTPOOLS_MOCK_LOG": log_path
+                }
+            }
+        ]
+    });
+    let mut pool = build_pool(&options.to_string()).unwrap();
+    let mut lease = pool.acquire().unwrap();
+    let sink = activity_sink();
+    let mut prompt = RuntimePrompt::text("analyze");
+    prompt.activity = Some(sink.clone());
+
+    let response = lease.ask(prompt).unwrap();
+    assert_eq!(response.text, "mock:analyze");
+    assert_eq!(
+        response.usage,
+        Some(json!({"inputTokens": 12, "outputTokens": 7, "totalTokens": 19}))
+    );
+
+    let events = drain_activity(&sink);
+    assert!(
+        events
+            .iter()
+            .any(|event| event.detail.as_deref() == Some("tool_call: search_docs"))
+    );
+
+    lease.finish().unwrap();
+    assert!(
+        pool.shutdown(agentpools::ShutdownMode::Drain)
+            .close_errors
+            .is_empty()
+    );
+    let _ = std::fs::remove_file(log_path);
+}

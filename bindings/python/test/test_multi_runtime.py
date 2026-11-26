@@ -41,3 +41,43 @@ class MultiRuntimeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await l1.finish()
                 await l2.finish()
+
+    async def test_api_v2_shared_acp_effort_usage_and_config_options(self):
+        async with AgentPool({
+            "apiVersion": 2,
+            "sharedProcess": True,
+            "agents": [
+                {
+                    "runtime": "acp",
+                    "program": str(MOCK),
+                    "args": ["acp"],
+                    "cwd": str(ROOT),
+                    "model": "gpt-5.4",
+                    "effort": "high",
+                    "configOptions": {"mode": "code"},
+                },
+                {
+                    "runtime": "acp",
+                    "program": str(MOCK),
+                    "args": ["acp"],
+                    "cwd": str(ROOT),
+                    "model": "gpt-5.4",
+                    "effort": "medium",
+                    "configOptions": {"mode": "ask"},
+                },
+            ],
+        }) as pool:
+            l1 = await pool.acquire(0)
+            l2 = await pool.acquire(1)
+            try:
+                res1 = await l1.ask("worker-1")
+                self.assertEqual(res1["text"], "mock:worker-1")
+                self.assertEqual(
+                    res1["usage"],
+                    {"inputTokens": 12, "outputTokens": 7, "totalTokens": 19},
+                )
+                res2 = await l2.ask("worker-2")
+                self.assertEqual(res2["text"], "mock:worker-2")
+            finally:
+                await l1.finish()
+                await l2.finish()

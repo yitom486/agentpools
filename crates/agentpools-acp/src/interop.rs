@@ -43,6 +43,10 @@ pub struct AcpAgentOptions {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub config_options: BTreeMap<String, String>,
+    #[serde(default)]
     pub timeouts: AcpTimeoutOptions,
     #[serde(default)]
     pub inherit_stderr: bool,
@@ -167,6 +171,8 @@ impl AcpAgentOptions {
         config.mcp_servers = self.mcp_servers;
         config.auth_method = self.auth_method;
         config.model = self.model;
+        config.effort = self.effort;
+        config.config_options = self.config_options;
         config.handshake_timeout = Duration::from_millis(self.timeouts.handshake_ms);
         config.prompt_timeout = Duration::from_millis(self.timeouts.prompt_ms);
         config.close_timeout = Duration::from_millis(self.timeouts.close_ms);
@@ -255,6 +261,8 @@ mod tests {
                 })],
                 auth_method: Some("oauth".into()),
                 model: Some("gpt-6-luna".into()),
+                effort: Some("high".into()),
+                config_options: BTreeMap::from([("mode".into(), "code".into())]),
                 timeouts: AcpTimeoutOptions::default(),
                 inherit_stderr: false,
                 auto_approve_permissions: false,
@@ -308,6 +316,7 @@ mod tests {
         let response = crate::AcpResponse {
             text: "5".into(),
             stop_reason: "end_turn".into(),
+            usage: None,
         };
         let response_json = serde_json::to_value(response).unwrap();
         assert_eq!(response_json["stopReason"], "end_turn");

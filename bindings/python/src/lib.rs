@@ -58,13 +58,14 @@ impl PyAgentPool {
         .to_string())
     }
 
-    fn close(&self, py: Python<'_>, drain: bool) -> PyResult<String> {
+    #[pyo3(signature = (drain = true, force = false))]
+    fn close(&self, py: Python<'_>, drain: bool, force: bool) -> PyResult<String> {
         let pool = self
             .pool
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        Ok(py.detach(move || close_pool(pool, drain)))
+        Ok(py.detach(move || close_pool(pool, drain, force)))
     }
 }
 
@@ -144,21 +145,40 @@ impl PySessionLease {
         .map_err(PyRuntimeError::new_err)
     }
 
-    fn finish(&self, py: Python<'_>) -> PyResult<()> {
+    fn reset(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(move || {
+            let mut guard = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+            let lease = guard
+                .as_mut()
+                .ok_or_else(|| "session lease is finished".to_string())?;
+            lease.reset().map_err(|error| error.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
+    #[pyo3(signature = (reset = false))]
+    fn finish(&self, py: Python<'_>, reset: bool) -> PyResult<()> {
         let lease = self
             .lease
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
         if let Some(lease) = lease {
-            py.detach(move || lease.finish().map_err(|error| error.to_string()))
-                .map_err(PyRuntimeError::new_err)?;
+            py.detach(move || {
+                if reset {
+                    lease.finish_and_reset()
+                } else {
+                    lease.finish()
+                }
+                .map_err(|error| error.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
         }
         Ok(())
     }
 }
 
-fn close_pool(pool: Option<Pool>, drain: bool) -> String {
+fn close_pool(pool: Option<Pool>, drain: bool, force: bool) -> String {
     let Some(mut pool) = pool else {
         return json!({
             "closed": true,
@@ -167,7 +187,9 @@ fn close_pool(pool: Option<Pool>, drain: bool) -> String {
         })
         .to_string();
     };
-    let mode = if drain {
+    let mode = if force {
+        ShutdownMode::Force
+    } else if drain {
         ShutdownMode::Drain
     } else {
         ShutdownMode::CancelPending

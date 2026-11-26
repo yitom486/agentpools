@@ -249,3 +249,71 @@ fn recoverable_error_keeps_session_and_uncertain_error_reopens_it() {
     pool.shutdown(ShutdownMode::Drain);
     assert_eq!(state.opens.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn force_shutdown_detaches_leaked_leases_and_cancels_active_ask() {
+    let state = Arc::new(State::default());
+    let mut pool = pool(&state, 2, 4);
+
+    // 1. Leaked lease held idle by a caller that never calls finish/drop.
+    let leaked_idle = pool.acquire_to(0).unwrap();
+    std::mem::forget(leaked_idle);
+
+    // 2. Worker executing a request gated on a Condvar.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let mut busy_lease = pool.acquire_to(1).unwrap();
+    let busy_thread =
+        std::thread::spawn(move || busy_lease.ask(Request::gated(99, entered_tx, gate_clone)));
+    entered_rx.recv().unwrap();
+
+    // Unblock the gate slightly later so the active task can unwind cleanly once force-cancelled.
+    let gate_release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    });
+
+    let started = std::time::Instant::now();
+    let report = pool.shutdown(ShutdownMode::Force);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Force shutdown took too long with leaked lease: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.panicked_workers, 0);
+    assert!(report.close_errors.is_empty());
+
+    let outcome = busy_thread.join().unwrap();
+    assert!(matches!(outcome, Err(TaskError::Cancelled)));
+    gate_release.join().unwrap();
+}
+
+#[test]
+fn lease_reset_and_finish_and_reset_reopen_session() {
+    let state = Arc::new(State::default());
+    let mut pool = pool(&state, 1, 2);
+
+    let mut lease = pool.acquire().unwrap();
+    let first = lease.ask(Request::simple(1)).unwrap();
+    assert_eq!(first, (1, 1));
+    assert_eq!(state.opens.load(Ordering::SeqCst), 1);
+
+    lease.reset().unwrap();
+    assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    let second = lease.ask(Request::simple(2)).unwrap();
+    assert_eq!(second, (2, 2));
+    assert_eq!(state.opens.load(Ordering::SeqCst), 2);
+
+    lease.finish_and_reset().unwrap();
+    assert_eq!(state.closes.load(Ordering::SeqCst), 2);
+
+    let mut next = pool.acquire().unwrap();
+    let third = next.ask(Request::simple(3)).unwrap();
+    assert_eq!(third, (3, 3));
+    assert_eq!(state.opens.load(Ordering::SeqCst), 3);
+    next.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+}

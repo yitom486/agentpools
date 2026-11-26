@@ -3,10 +3,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -168,17 +170,233 @@ unsafe extern "C" {
     safe fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Dedicated JSON-RPC/line-delimited stdio transport for a single child process.
-pub struct JsonProcess {
-    child: Child,
+const STDERR_RING_CAPACITY: usize = 16 * 1024;
+
+/// Bounded ring buffer capturing the trailing bytes of a contained child's stderr.
+#[derive(Clone, Default)]
+pub struct StderrTail {
+    inner: Arc<StderrBufferState>,
+}
+
+#[derive(Default)]
+struct StderrBufferState {
+    bytes: Mutex<VecDeque<u8>>,
+    finished: AtomicBool,
+}
+
+impl StderrTail {
+    fn push_chunk(&self, chunk: &[u8]) {
+        let mut guard = self
+            .inner
+            .bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let overflow = (guard.len() + chunk.len()).saturating_sub(STDERR_RING_CAPACITY);
+        for _ in 0..overflow.min(guard.len()) {
+            guard.pop_front();
+        }
+        let start = chunk.len().saturating_sub(STDERR_RING_CAPACITY);
+        guard.extend(&chunk[start..]);
+    }
+
+    fn mark_finished(&self) {
+        self.inner.finished.store(true, Ordering::Release);
+    }
+
+    /// Returns the non-empty trailing stderr text, waiting briefly for the stderr reader to drain on exit.
+    pub fn snapshot_settled(&self, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        while !self.inner.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.snapshot()
+    }
+
+    /// Returns the non-empty trailing stderr text captured so far.
+    pub fn snapshot(&self) -> Option<String> {
+        let guard = self
+            .inner
+            .bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.is_empty() {
+            return None;
+        }
+        let bytes: Vec<u8> = guard.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+fn spawn_stderr_reader(stderr: ChildStderr, tail: StderrTail) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("agentpools-transport-stderr".into())
+        .spawn(move || {
+            let mut reader = stderr;
+            let mut buf = [0_u8; 2048];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => tail.push_chunk(&buf[..n]),
+                }
+            }
+            tail.mark_finished();
+        })
+}
+
+/// Child process with unified OS process-tree containment and bounded stderr capture.
+pub struct ContainedChild {
     stdin: Option<ChildStdin>,
-    incoming: Receiver<Result<Value, String>>,
-    pending: VecDeque<Value>,
-    reader: Option<JoinHandle<()>>,
+    stdout: Option<ChildStdout>,
+    child: Child,
+    stderr_tail: StderrTail,
+    stderr_reader: Option<JoinHandle<()>>,
     process_id: u32,
     /// Windows containment: open until drop so wedged grandchildren die with us.
     #[cfg(windows)]
-    _job: Option<WindowsJob>,
+    job: Option<WindowsJob>,
+}
+
+impl ContainedChild {
+    /// Spawns a child process inside an isolated OS process group / kill-on-close Job.
+    pub fn spawn(config: &ProcessConfig) -> Result<Self, TransportError> {
+        let mut command = Command::new(&config.program);
+        command
+            .args(&config.args)
+            .current_dir(&config.cwd)
+            .envs(&config.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if config.inherit_stderr {
+                Stdio::inherit()
+            } else {
+                Stdio::piped()
+            });
+
+        // Unix: own process group so `force_kill` reaps grandchildren too.
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(|| {
+                if libc_setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = command.spawn().map_err(TransportError::Spawn)?;
+
+        // Assign Windows Job containment immediately so even early setup errors reap the tree.
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            WindowsJob::contain(child.as_raw_handle())
+        };
+
+        let Some(stdin) = child.stdin.take() else {
+            let _ = force_kill(&mut child);
+            let _ = child.wait();
+            return Err(TransportError::Protocol("missing child stdin pipe".into()));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = force_kill(&mut child);
+            let _ = child.wait();
+            return Err(TransportError::Protocol("missing child stdout pipe".into()));
+        };
+
+        let stderr_tail = StderrTail::default();
+        let stderr_reader = if config.inherit_stderr {
+            stderr_tail.mark_finished();
+            None
+        } else if let Some(stderr) = child.stderr.take() {
+            Some(spawn_stderr_reader(stderr, stderr_tail.clone()).map_err(TransportError::Spawn)?)
+        } else {
+            stderr_tail.mark_finished();
+            None
+        };
+
+        let process_id = child.id();
+        Ok(Self {
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            child,
+            stderr_tail,
+            stderr_reader,
+            process_id,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+
+    pub fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    pub fn has_job_containment(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stderr_tail(&self) -> Option<String> {
+        self.stderr_tail.snapshot()
+    }
+
+    pub fn stderr_tail_settled(&self, wait: Duration) -> Option<String> {
+        self.stderr_tail.snapshot_settled(wait)
+    }
+
+    pub fn stderr_tail_handle(&self) -> StderrTail {
+        self.stderr_tail.clone()
+    }
+
+    /// Closes containment and terminates the child tree along with optional stdout reader.
+    pub fn terminate(
+        &mut self,
+        reader: Option<JoinHandle<()>>,
+        grace_period: Duration,
+    ) -> io::Result<()> {
+        let _ = self.stdin.take();
+        // Windows: release containment first so kill-on-close reaps grandchildren
+        // before we join readers (they may hold pipes open and stall the join).
+        #[cfg(windows)]
+        drop(self.job.take());
+        let result = terminate_child(&mut self.child, reader, grace_period);
+        join_reader(self.stderr_reader.take(), Duration::from_secs(2));
+        result
+    }
+}
+
+impl Drop for ContainedChild {
+    fn drop(&mut self) {
+        let _ = self.terminate(None, Duration::from_millis(500));
+    }
+}
+
+/// Dedicated JSON-RPC/line-delimited stdio transport for a single child process.
+pub struct JsonProcess {
+    stdin: Option<ChildStdin>,
+    child: ContainedChild,
+    incoming: Receiver<Result<Value, String>>,
+    pending: VecDeque<Value>,
+    reader: Option<JoinHandle<()>>,
 }
 
 /// Windows Job Object with kill-on-close (no new dependency: hand-rolled FFI).
@@ -314,50 +532,13 @@ mod win_job {
 
 impl JsonProcess {
     pub fn spawn(config: &ProcessConfig) -> Result<Self, TransportError> {
-        let mut command = Command::new(&config.program);
-        command
-            .args(&config.args)
-            .current_dir(&config.cwd)
-            .envs(&config.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if config.inherit_stderr {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            });
-
-        // Unix: own process group so `force_kill` reaps grandchildren too.
-        // A forked child is never a group leader, so setsid cannot fail here;
-        // a failure aborts spawn loudly instead of mis-signalling our own group.
-        #[cfg(unix)]
-        unsafe {
-            command.pre_exec(|| {
-                if libc_setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-
-        let mut child = command.spawn().map_err(TransportError::Spawn)?;
+        let mut child = ContainedChild::spawn(config)?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| TransportError::Protocol("missing child stdin pipe".into()))?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| TransportError::Protocol("missing child stdout pipe".into()))?;
-        let process_id = child.id();
-
-        // Windows: contain the child tree so crashes/wedges without `close`
-        // leave no orphans. Best-effort: nested-job conflicts fall back to plain spawn.
-        #[cfg(windows)]
-        let contained = {
-            use std::os::windows::io::AsRawHandle;
-            WindowsJob::contain(child.as_raw_handle())
-        };
 
         let (sender, incoming) = mpsc::channel();
         let reader = thread::Builder::new()
@@ -390,19 +571,24 @@ impl JsonProcess {
             .map_err(TransportError::Spawn)?;
 
         Ok(Self {
-            child,
             stdin: Some(stdin),
+            child,
             incoming,
             pending: VecDeque::new(),
             reader: Some(reader),
-            process_id,
-            #[cfg(windows)]
-            _job: contained,
         })
     }
 
     pub fn process_id(&self) -> u32 {
-        self.process_id
+        self.child.process_id()
+    }
+
+    fn enrich_protocol_error(&self, message: impl Into<String>) -> TransportError {
+        let message = message.into();
+        match self.child.stderr_tail_settled(Duration::from_millis(50)) {
+            Some(stderr) => TransportError::Protocol(format!("{message}; stderr: {stderr}")),
+            None => TransportError::Protocol(message),
+        }
     }
 
     pub fn send(&mut self, message: &Value) -> Result<(), TransportError> {
@@ -424,10 +610,10 @@ impl JsonProcess {
         }
         match self.incoming.recv_timeout(timeout) {
             Ok(Ok(msg)) => Ok(Some(msg)),
-            Ok(Err(err)) => Err(TransportError::Protocol(err)),
+            Ok(Err(err)) => Err(self.enrich_protocol_error(err)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
-                Err(TransportError::Protocol("process stdout closed".into()))
+                Err(self.enrich_protocol_error("process stdout closed"))
             }
         }
     }
@@ -466,10 +652,10 @@ impl JsonProcess {
                 .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
                 Ok(Ok(msg)) => return Ok(msg),
-                Ok(Err(err)) => return Err(TransportError::Protocol(err)),
+                Ok(Err(err)) => return Err(self.enrich_protocol_error(err)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(TransportError::Protocol("process stdout closed".into()));
+                    return Err(self.enrich_protocol_error("process stdout closed"));
                 }
             }
         }
@@ -503,25 +689,16 @@ impl JsonProcess {
     /// Closes stdin (sending EOF to process), then waits up to `grace_period` before force killing.
     pub fn close(&mut self) -> Result<(), TransportError> {
         self.stdin.take();
-        // Windows: release containment first so kill-on-close reaps
-        // grandchildren before we join the stdout reader (they may hold the
-        // pipe open and stall the join).
-        #[cfg(windows)]
-        drop(self._job.take());
-        terminate_child(
-            &mut self.child,
-            self.reader.take(),
-            Duration::from_millis(500),
-        )
-        .map_err(TransportError::Io)
+        self.child
+            .terminate(self.reader.take(), Duration::from_millis(500))
+            .map_err(TransportError::Io)
     }
 
     /// Terminate immediately with custom grace period.
     pub fn terminate(&mut self, grace_period: Duration) -> Result<(), TransportError> {
         self.stdin.take();
-        #[cfg(windows)]
-        drop(self._job.take());
-        terminate_child(&mut self.child, self.reader.take(), grace_period)
+        self.child
+            .terminate(self.reader.take(), grace_period)
             .map_err(TransportError::Io)
     }
 }
@@ -625,7 +802,7 @@ mod tests {
         assert!(pid_alive(pid), "sleeper must be alive before drop");
         #[cfg(windows)]
         assert!(
-            process._job.is_some(),
+            process.child.has_job_containment(),
             "job containment must be established at spawn"
         );
         // Never call close(): Drop alone must reap the child, fast: the
@@ -681,5 +858,38 @@ mod tests {
         assert!(err.to_string().contains("test error"));
         let err = TransportError::Cancelled;
         assert_eq!(err.to_string(), "operation cancelled");
+    }
+
+    #[test]
+    fn bounded_stderr_capture_enriches_eof_errors() {
+        let mut config = if cfg!(windows) {
+            let mut c = ProcessConfig::new("cmd", ".");
+            c.args = vec!["/C".into(), "echo boom-tail 1>&2 & exit 1".into()];
+            c
+        } else {
+            let mut c = ProcessConfig::new("sh", ".");
+            c.args = vec!["-c".into(), "echo boom-tail >&2; exit 1".into()];
+            c
+        };
+        config.inherit_stderr = false;
+        let mut process = JsonProcess::spawn(&config).expect("process spawns");
+        let err = process
+            .receive_fresh(Instant::now() + Duration::from_secs(5), None)
+            .expect_err("exiting process should produce stdout EOF error");
+        let msg = err.to_string();
+        assert!(msg.contains("process stdout closed"), "unexpected: {msg}");
+        assert!(msg.contains("boom-tail"), "expected stderr tail in: {msg}");
+
+        // Ring buffer stays bounded at 16 KiB while preserving the newest tail.
+        let tail = StderrTail::default();
+        let older = vec![b'A'; 20 * 1024];
+        let newer = b"FINAL_TAIL_MARKER\n";
+        tail.push_chunk(&older);
+        tail.push_chunk(newer);
+        let guard = tail.inner.bytes.lock().unwrap();
+        assert_eq!(guard.len(), STDERR_RING_CAPACITY);
+        drop(guard);
+        let snap = tail.snapshot().expect("snapshot present");
+        assert!(snap.ends_with("FINAL_TAIL_MARKER"));
     }
 }

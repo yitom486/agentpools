@@ -34,11 +34,17 @@ class SessionLease:
         encoded = await asyncio.to_thread(native.ask, _encode_prompt(prompt))
         return json.loads(encoded)
 
-    async def finish(self) -> None:
+    async def reset(self) -> None:
+        native = self._native
+        if native is None:
+            raise RuntimeError("session lease is finished")
+        await asyncio.to_thread(native.reset)
+
+    async def finish(self, *, reset: bool = False) -> None:
         native = self._native
         if native is not None:
             self._native = None
-            await asyncio.to_thread(native.finish)
+            await asyncio.to_thread(native.finish, reset)
 
     async def __aenter__(self) -> "SessionLease":
         return self
@@ -68,8 +74,8 @@ class AgentPool:
     def status(self) -> dict[str, Any]:
         return json.loads(self._native.status_json())
 
-    async def close(self, *, drain: bool = True) -> dict[str, Any]:
-        encoded = await asyncio.to_thread(self._native.close, drain)
+    async def close(self, *, drain: bool = True, force: bool = False) -> dict[str, Any]:
+        encoded = await asyncio.to_thread(self._native.close, drain, force)
         return json.loads(encoded)
 
     async def __aenter__(self) -> "AgentPool":

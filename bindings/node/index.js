@@ -69,10 +69,19 @@ class SessionLease {
     return JSON.parse(this._native.drainEvents())
   }
 
-  finish() {
+  async reset() {
+    if (this._finishing) throw new Error('session lease is finished')
+    const call = this._tail.then(() => this._native.reset())
+    this._tail = call.then(() => undefined, () => undefined)
+    await call
+  }
+
+  finish({ reset = false } = {}) {
     if (this._finishPromise) return this._finishPromise
     this._finishing = true
-    this._finishPromise = this._tail.then(() => this._native.finish()).then(() => undefined)
+    this._finishPromise = this._tail
+      .then(() => this._native.finish(reset))
+      .then(() => undefined)
     return this._finishPromise
   }
 }
@@ -100,8 +109,8 @@ class AgentPool {
     return JSON.parse(this._native.statusJson())
   }
 
-  async close({ drain = true } = {}) {
-    return JSON.parse(await this._native.close(drain))
+  async close({ drain = true, force = false } = {}) {
+    return JSON.parse(await this._native.close(drain, force))
   }
 }
 

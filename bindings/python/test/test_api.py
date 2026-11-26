@@ -133,5 +133,36 @@ class BindingIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await pool.close(drain=False)
             shutil.rmtree(directory, ignore_errors=True)
 
+    async def test_lease_reset_finish_reset_and_force_close(self):
+        directory, log_path, options = fixture()
+        options["agents"][0]["env"]["AGENTPOOLS_MOCK_MULTI_SESSION"] = "1"
+        pool = AgentPool(options)
+        try:
+            lease = await pool.acquire()
+            self.assertEqual((await lease.ask("turn 1"))["text"], "mock:turn 1")
+            await lease.reset()
+            self.assertEqual((await lease.ask("turn 2"))["text"], "mock:turn 2")
+            await lease.finish(reset=True)
+            lease2 = await pool.acquire()
+            self.assertEqual((await lease2.ask("turn 3"))["text"], "mock:turn 3")
+            await lease2.finish()
+            await pool.close(drain=True)
+
+            messages = [json.loads(line) for line in log_path.read_text().splitlines()]
+            self.assertEqual(sum(m.get("method") == "session/new" for m in messages), 3)
+        finally:
+            await pool.close(force=True)
+            shutil.rmtree(directory, ignore_errors=True)
+
+        force_dir, _, force_options = fixture()
+        leaked_pool = AgentPool(force_options)
+        try:
+            leaked = await leaked_pool.acquire()
+            self.assertEqual((await leaked.ask("before leak"))["text"], "mock:before leak")
+            report = await leaked_pool.close(force=True)
+            self.assertEqual(report["closed"], True)
+        finally:
+            shutil.rmtree(force_dir, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main()

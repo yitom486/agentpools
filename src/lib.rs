@@ -12,7 +12,10 @@ mod error;
 mod lease;
 mod pool;
 
-pub use activity::{ActivityEvent, ActivitySink, activity_sink, drain_activity, record_activity};
+pub use activity::{
+    ActivityEvent, ActivitySink, activity_sink, drain_activity, record_activity,
+    record_activity_detail,
+};
 
 pub use backend::{AgentBackend, AgentSession};
 pub use cancellation::CancellationToken;
