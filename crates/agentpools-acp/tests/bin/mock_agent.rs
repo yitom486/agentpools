@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scenario = std::env::var("AGENTPOOLS_MOCK_SCENARIO").unwrap_or_default();
+    let multi_session = std::env::var("AGENTPOOLS_MOCK_MULTI_SESSION")
+        .ok()
+        .as_deref()
+        == Some("1");
     let log = std::env::var("AGENTPOOLS_MOCK_LOG")?;
     let mut input = BufReader::new(io::stdin().lock());
     // Keep the stdout handle, not a lock held for the lifetime of this loop:
@@ -68,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .cloned()
                         .unwrap_or_default();
                 }
-                let session_id = if scenario == "shared-concurrency" {
+                let session_id = if scenario == "shared-concurrency" || multi_session {
                     let session_id = format!("mock-session-{next_session_id}");
                     next_session_id += 1;
                     record(Path::new(&log), &json!({"mockSessionCreated": session_id}))?;
@@ -323,12 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "session/close" => {
                 respond(&mut output, id, json!({}))?;
-                if scenario != "shared-concurrency"
-                    && std::env::var("AGENTPOOLS_MOCK_MULTI_SESSION")
-                        .ok()
-                        .as_deref()
-                        != Some("1")
-                {
+                if scenario != "shared-concurrency" && !multi_session {
                     break;
                 }
             }
