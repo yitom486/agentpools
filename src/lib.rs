@@ -21,4 +21,4 @@ pub use backend::{AgentBackend, AgentSession};
 pub use cancellation::CancellationToken;
 pub use error::{AcquireError, BuildError, TaskError};
 pub use lease::{LeaseHandle, SessionLease};
-pub use pool::{AgentPool, PoolConfig, PoolStatus, ShutdownMode, ShutdownReport};
+pub use pool::{AgentPool, PoolConfig, PoolStatus, SessionPolicy, ShutdownMode, ShutdownReport};

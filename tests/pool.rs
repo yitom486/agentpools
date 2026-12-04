@@ -1,6 +1,6 @@
 use agentpools::{
     AcquireError, AgentBackend, AgentPool, AgentSession, CancellationToken, PoolConfig,
-    ShutdownMode, TaskError,
+    SessionPolicy, ShutdownMode, TaskError,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -116,7 +116,16 @@ impl AgentSession<Request, (u32, usize), &'static str> for Session {
 }
 
 fn pool(state: &Arc<State>, workers: usize, max_queued: usize) -> AgentPool<Backend> {
-    AgentPool::new(
+    pool_with_policy(state, workers, max_queued, SessionPolicy::Fresh)
+}
+
+fn pool_with_policy(
+    state: &Arc<State>,
+    workers: usize,
+    max_queued: usize,
+    policy: SessionPolicy,
+) -> AgentPool<Backend> {
+    AgentPool::new_with_policy(
         Backend(Arc::clone(state)),
         SessionConfig {
             mcp_servers: vec!["caller-filesystem".into(), "caller-search".into()],
@@ -126,6 +135,7 @@ fn pool(state: &Arc<State>, workers: usize, max_queued: usize) -> AgentPool<Back
             workers,
             max_queued,
         },
+        policy,
     )
     .unwrap()
 }
@@ -202,7 +212,7 @@ fn lease_reserves_worker_during_external_validation() {
     assert_eq!(lease.ask(Request::simple(10)).unwrap().1, first.1);
     lease.finish().unwrap();
     let mut next = queued.wait().unwrap();
-    assert_eq!(next.ask(Request::simple(8)).unwrap(), (8, first.1));
+    assert_ne!(next.ask(Request::simple(8)).unwrap().1, first.1);
     next.finish().unwrap();
     pool.shutdown(ShutdownMode::Drain);
 }
@@ -214,9 +224,14 @@ fn queued_lease_can_be_cancelled_and_queue_is_bounded() {
     let lease = pool.acquire().unwrap();
     let queued = pool.request_lease().unwrap();
     assert!(matches!(pool.request_lease(), Err(AcquireError::QueueFull)));
-    queued.cancel();
+    queued.cancellation_token().cancel();
     assert!(matches!(queued.wait(), Err(AcquireError::Cancelled)));
+    assert_eq!(pool.status().queued, 0);
+    let next = pool
+        .request_lease()
+        .expect("cancelled waiter must free capacity before release");
     lease.finish().unwrap();
+    next.wait().unwrap().finish().unwrap();
     pool.shutdown(ShutdownMode::Drain);
 }
 
@@ -315,5 +330,58 @@ fn lease_reset_and_finish_and_reset_reopen_session() {
     assert_eq!(third, (3, 3));
     assert_eq!(state.opens.load(Ordering::SeqCst), 3);
     next.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+}
+
+#[test]
+fn drop_closes_fresh_session_but_opt_in_reuses_it() {
+    for (policy, reuse) in [(SessionPolicy::Fresh, false), (SessionPolicy::Reuse, true)] {
+        let state = Arc::new(State::default());
+        let mut pool = pool_with_policy(&state, 1, 1, policy);
+        let mut first = pool.acquire().unwrap();
+        let first_id = first.ask(Request::simple(1)).unwrap().1;
+        drop(first);
+        let mut next = pool.acquire().unwrap();
+        assert_eq!(next.ask(Request::simple(2)).unwrap().1 == first_id, reuse);
+        next.finish().unwrap();
+        pool.shutdown(ShutdownMode::Drain);
+    }
+}
+
+#[test]
+fn async_lease_notifies_on_release_and_cancel() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Signal(mpsc::Sender<()>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let state = Arc::new(State::default());
+    let mut pool = pool(&state, 1, 2);
+    let first = pool.acquire().unwrap();
+    let mut cancelled = pool.request_lease().unwrap();
+    let mut next = pool.request_lease().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Signal(tx)));
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut cancelled).poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
+    cancelled.cancel();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        Pin::new(&mut cancelled).poll(&mut cx),
+        Poll::Ready(Err(AcquireError::Cancelled))
+    ));
+    first.finish().unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let Poll::Ready(Ok(lease)) = Pin::new(&mut next).poll(&mut cx) else {
+        panic!("release should wake the next lease")
+    };
+    lease.finish().unwrap();
     pool.shutdown(ShutdownMode::Drain);
 }

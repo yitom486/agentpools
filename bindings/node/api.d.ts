@@ -24,6 +24,8 @@ export interface AcpAgentOptions {
 export interface AcpPoolOptions {
   apiVersion: 1
   agents: AcpAgentOptions[]
+  /** Preserve the previous conversation across leases. Default false. */
+  reuseSession?: boolean
   maxQueued?: number
 }
 
@@ -93,7 +95,7 @@ export class SessionLease {
 
 export class AgentPool {
   constructor(options: AcpPoolOptions | MultiRuntimePoolOptions)
-  acquire(agentIndex?: number): Promise<SessionLease>
+  acquire(agentIndex?: number, options?: { signal?: AbortSignal }): Promise<SessionLease>
   status(): PoolStatus
   close(options?: { drain?: boolean; force?: boolean }): Promise<ShutdownReport>
 }
@@ -153,6 +155,8 @@ export type RuntimeAgentOptions =
 export interface MultiRuntimePoolOptions {
   apiVersion: 2
   agents: RuntimeAgentOptions[]
+  /** Preserve the previous conversation across leases. Default false. */
+  reuseSession?: boolean
   maxQueued?: number
   sharedProcess?: boolean
 }

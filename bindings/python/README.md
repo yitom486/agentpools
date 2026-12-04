@@ -9,7 +9,7 @@
 ## 1. 核心特性
 
 - **极致轻量高效**：基于 PyO3 与 Rust 原生线程池，避开 Python GIL 锁限制，多 Worker 并发性能极佳。
-- **上下文管理器完美支持**：使用 `async with AgentPool(...)` 与 `async with await pool.acquire()`，自动管理获取与安全归还，无句柄泄漏之忧。
+- **上下文管理器完美支持**：使用 `async with AgentPool(...)` 与 `async with await pool.acquire()`，自动管理获取和归还。默认在归还时关闭旧会话；如确需跨租约继承历史，设 `"reuseSession": True`。
 - **多运行时与统一 MCP**：完全支持 API v2，可在同一个池中混合调度 Codex app-server、Pi RPC 和 ACP，并统一注入 MCP 工具。
 
 ---
