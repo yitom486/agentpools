@@ -61,6 +61,7 @@ pub enum AcquireError<Error> {
     QueueFull,
     NoSuchAgent,
     Open(Error),
+    Close(Error),
     Cancelled,
     WorkerStopped,
 }
@@ -72,6 +73,7 @@ impl<Error: fmt::Display> fmt::Display for AcquireError<Error> {
             Self::QueueFull => write!(f, "agent pool queue is full"),
             Self::NoSuchAgent => write!(f, "agent index does not exist"),
             Self::Open(error) => write!(f, "cannot open agent session: {error}"),
+            Self::Close(error) => write!(f, "cannot close agent session: {error}"),
             Self::Cancelled => write!(f, "session acquisition was cancelled"),
             Self::WorkerStopped => write!(f, "agent worker stopped"),
         }
@@ -81,7 +83,7 @@ impl<Error: fmt::Display> fmt::Display for AcquireError<Error> {
 impl<Error: std::error::Error + 'static> std::error::Error for AcquireError<Error> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Open(error) => Some(error),
+            Self::Open(error) | Self::Close(error) => Some(error),
             _ => None,
         }
     }

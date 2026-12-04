@@ -59,12 +59,13 @@ flowchart LR
 ### ① 租借生命周期（Lease Lifecycle）
 - **`acquire([targetIndex])`**：
   - 从池中借出一个 Worker；可不带参数（获取任意空闲 Worker），或传入索引（指定获取配置数组中第 N 个 Worker）。
-  - 返回独占的 `lease` 凭据。
+  - 返回独占的 `lease` 凭据。Node 可用 `pool.acquire(index, { signal })` 取消等待，不再占用排队容量。Rust 的排队句柄同时支持 `.wait()` 与 `.await`。
 - **`lease.ask(prompt)`**：
   - 在当前独占会话上执行一轮请求，返回 `{ text: string, stopReason: string }`。
   - 同一个 lease 可以多次调用 `ask()`，历史上下文自动保留。
 - **`lease.finish()`**：
   - 显式归还 Worker。归还前该 Worker 处于独占锁定状态，其它并发排队任务绝不插队。
+  - 默认关闭旧会话，下一个租约不继承历史。已有私有工作流若依赖跨租约延续，可显式设置 `reuseSession: true`。即使启用了会话复用，`finish({ reset: true })`（Python：`finish(reset=True)`）仍会清理会话。
   - Python 中通过 `async with lease:` 自动隐式调用 `finish()`。
 - **`pool.close({ drain: true })`**：
   - 关闭池。`drain: true` 表示排队任务全部处理完毕后再退出。

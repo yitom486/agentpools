@@ -94,14 +94,24 @@ class AgentPool {
     this._native = native.createPool(JSON.stringify(options))
   }
 
-  async acquire(agentIndex) {
+  async acquire(agentIndex, { signal } = {}) {
+    signal?.throwIfAborted()
     const nativeLease = this._native.requestLease(agentIndex)
+    const cancel = () => nativeLease.cancel()
+    signal?.addEventListener('abort', cancel, { once: true })
     try {
       const selectedAgent = await nativeLease.ready()
+      if (signal?.aborted) {
+        await nativeLease.finish()
+        signal.throwIfAborted()
+      }
       return new SessionLease(nativeLease, selectedAgent)
     } catch (error) {
       nativeLease.cancel()
+      signal?.throwIfAborted()
       throw error
+    } finally {
+      signal?.removeEventListener('abort', cancel)
     }
   }
 

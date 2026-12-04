@@ -115,6 +115,7 @@ test(
   { skip: !fs.existsSync(mockAgent) },
   async () => {
     const testCase = fixture()
+    testCase.options.reuseSession = true
     const pool = new AgentPool(testCase.options)
     let lease
     try {
@@ -156,3 +157,82 @@ test(
     }
   },
 )
+
+test('fresh leases keep a shared ACP process but not its old session', { skip: !fs.existsSync(mockAgent) }, async () => {
+  const testCase = fixture()
+  const { agents } = testCase.options
+  agents[0].env.AGENTPOOLS_MOCK_MULTI_SESSION = '1'
+  const pool = new AgentPool({ apiVersion: 2, sharedProcess: true, agents: [
+    { ...agents[0], runtime: 'acp' },
+  ] })
+  try {
+    const first = await pool.acquire()
+    await first.ask('one')
+    await first.ask('two')
+    await first.finish()
+    const next = await pool.acquire()
+    await next.ask('three')
+    await next.finish()
+    const messages = fs.readFileSync(testCase.logPath, 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+    assert.equal(messages.filter((entry) => entry.method === 'initialize').length, 1)
+    const sessions = messages.filter((entry) => entry.method === 'session/prompt')
+      .map((entry) => entry.params.sessionId)
+    assert.equal(sessions.length, 3)
+    assert.equal(sessions[0], sessions[1])
+    assert.notEqual(sessions[1], sessions[2])
+  } finally {
+    await pool.close({ force: true })
+    fs.rmSync(testCase.directory, { recursive: true, force: true })
+  }
+})
+
+test('queued acquire can be aborted and frees capacity before an active lease finishes', { skip: !fs.existsSync(mockAgent) }, async () => {
+  const testCase = fixture()
+  const pool = new AgentPool({ ...testCase.options, maxQueued: 1 })
+  try {
+    const active = await pool.acquire()
+    const abort = new AbortController()
+    const cancelled = pool.acquire(undefined, { signal: abort.signal })
+    const rejected = assert.rejects(cancelled, { name: 'AbortError' })
+    assert.equal(pool.status().queued, 1)
+    abort.abort()
+    await rejected
+    assert.equal(pool.status().queued, 0)
+    const next = pool.acquire()
+    assert.equal(pool.status().queued, 1)
+    await active.finish()
+    await (await next).finish()
+  } finally {
+    await pool.close({ force: true })
+    fs.rmSync(testCase.directory, { recursive: true, force: true })
+  }
+})
+
+test('concurrent acquire does not block finish with a one-thread libuv pool', { skip: !fs.existsSync(mockAgent) }, () => {
+  const { spawnSync } = require('node:child_process')
+  const testCase = fixture()
+  try {
+    const script = `
+      const assert = require('node:assert/strict')
+      const { AgentPool } = require(${JSON.stringify(require.resolve('..'))})
+      async function main() {
+        const pool = new AgentPool(${JSON.stringify(testCase.options)})
+        try {
+          const active = await pool.acquire()
+          const next = pool.acquire()
+          assert.equal(pool.status().queued, 1)
+          await active.finish()
+          await (await next).finish()
+        } finally { await pool.close({ force: true }) }
+      }
+      main().catch(error => { console.error(error); process.exitCode = 1 })
+    `
+    const child = spawnSync(process.execPath, ['-e', script], {
+      encoding: 'utf8', timeout: 8000, env: { ...process.env, UV_THREADPOOL_SIZE: '1' },
+    })
+    assert.ifError(child.error)
+    assert.equal(child.status, 0, child.stderr)
+  } finally {
+    fs.rmSync(testCase.directory, { recursive: true, force: true })
+  }
+})

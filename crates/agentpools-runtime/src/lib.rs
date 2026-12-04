@@ -11,7 +11,9 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agentpools::{ActivitySink, AgentBackend, AgentPool, AgentSession, CancellationToken};
+use agentpools::{
+    ActivitySink, AgentBackend, AgentPool, AgentSession, CancellationToken, SessionPolicy,
+};
 use agentpools_acp::{
     AcpAgentOptions, AcpBackend, AcpConfig, AcpError, AcpPoolOptions, AcpPrompt, AcpResponse,
     AcpSession, SharedAcpBackend, SharedAcpSession, shared_process_profile_mismatch,
@@ -670,11 +672,19 @@ impl NativeAgentOptions {
 
 /// Parse either the existing ACP-only API v1 or API v2 with per-worker runtime tags.
 pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String> {
-    let value: Value = serde_json::from_str(config_json).map_err(|error| error.to_string())?;
+    let mut value: Value = serde_json::from_str(config_json).map_err(|error| error.to_string())?;
     let version = value
         .get("apiVersion")
         .and_then(Value::as_u64)
         .ok_or("apiVersion is required")?;
+    let reuse_session = value
+        .as_object_mut()
+        .and_then(|value| value.remove("reuseSession"));
+    let session_policy = match reuse_session {
+        None | Some(Value::Bool(false)) => SessionPolicy::Fresh,
+        Some(Value::Bool(true)) => SessionPolicy::Reuse,
+        Some(_) => return Err("reuseSession must be a boolean".into()),
+    };
     let (agents, max_queued) = match version {
         1 => {
             let options: AcpPoolOptions =
@@ -796,12 +806,13 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
     if max_queued == 0 {
         return Err("maxQueued must be greater than zero".into());
     }
-    AgentPool::with_agents(
+    AgentPool::with_agents_and_policy(
         agents
             .into_iter()
             .map(|config| (RuntimeBackend, config))
             .collect(),
         max_queued,
+        session_policy,
     )
     .map_err(|error| error.to_string())
 }

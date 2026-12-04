@@ -12,6 +12,8 @@
 - **独占租用（Lease）保障**：支持多轮对话、中间异步校验，期间 Worker 槽位绝对锁定，杜绝并发插队污染上下文。
 - **多运行时与统一 MCP**：完全支持 API v2，可在同一个池中混合调度 Codex app-server、Pi RPC 和 ACP，并统一注入 MCP 工具。
 
+
+排队等待不占用 libuv 后台线程。用 `pool.acquire(undefined, { signal: controller.signal })` 可取消排队；已获得的租约仍由调用方 `finish()` 归还。默认归还即结束旧会话，只有 `reuseSession: true` 才继承上一份租约的历史。
 ---
 
 ## 2. 本地开发与构建

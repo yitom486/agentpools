@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use agentpools::{AcquireError, AgentPool, CancellationToken, PoolConfig, ShutdownMode, TaskError};
+use agentpools::{
+    AcquireError, AgentPool, CancellationToken, PoolConfig, SessionPolicy, ShutdownMode, TaskError,
+};
 use agentpools_acp::{
     ACP_POOL_API_VERSION, AcpAgentOptions, AcpBackend, AcpConfig, AcpError, AcpPoolOptions,
     AcpPrompt, AcpTimeoutOptions, HostRequestHandler, SharedAcpBackend,
@@ -40,13 +42,14 @@ fn test_config(scenario: &str) -> (AcpConfig, PathBuf) {
 }
 
 fn pool(config: AcpConfig) -> AgentPool<AcpBackend> {
-    AgentPool::new(
+    AgentPool::new_with_policy(
         AcpBackend,
         config,
         PoolConfig {
             workers: 1,
             max_queued: 4,
         },
+        SessionPolicy::Reuse,
     )
     .unwrap()
 }

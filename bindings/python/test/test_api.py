@@ -120,7 +120,7 @@ class BindingIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await pool.close(drain=True)
 
             messages = [json.loads(line) for line in log_path.read_text().splitlines()]
-            self.assertEqual(sum(m.get("method") == "session/new" for m in messages), 1)
+            self.assertEqual(sum(m.get("method") == "session/new" for m in messages), 2)
             prompts = [
                 m["params"]["prompt"][0]["text"]
                 for m in messages

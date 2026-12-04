@@ -133,17 +133,22 @@ impl NativeSessionLease {
     }
 
     #[napi]
-    pub fn ready(&self) -> Result<AsyncTask<WaitLeaseTask>> {
+    pub fn ready<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, u32>> {
         let handle = self
             .request
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .ok_or_else(|| Error::from_reason("lease request can only be awaited once"))?;
-        Ok(AsyncTask::new(WaitLeaseTask {
-            handle: Some(handle),
-            lease: Arc::clone(&self.lease),
-        }))
+        let storage = Arc::clone(&self.lease);
+        env.spawn_future(async move {
+            let lease = handle
+                .await
+                .map_err(|error| Error::from_reason(error.to_string()))?;
+            let index = lease.agent_index() as u32;
+            *storage.lock().unwrap_or_else(|error| error.into_inner()) = Some(lease);
+            Ok(index)
+        })
     }
 
     #[napi]
@@ -213,33 +218,6 @@ impl NativeSessionLease {
             lease: Some(lease),
             reset: reset.unwrap_or(false),
         }))
-    }
-}
-
-pub struct WaitLeaseTask {
-    handle: Option<RuntimeLeaseHandle>,
-    lease: Arc<Mutex<Option<RuntimeLease>>>,
-}
-
-impl Task for WaitLeaseTask {
-    type Output = u32;
-    type JsValue = u32;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let handle = self
-            .handle
-            .take()
-            .ok_or_else(|| Error::from_reason("lease request was already consumed"))?;
-        let lease = handle
-            .wait()
-            .map_err(|error| Error::from_reason(error.to_string()))?;
-        let agent_index = lease.agent_index() as u32;
-        *self.lease.lock().unwrap_or_else(|error| error.into_inner()) = Some(lease);
-        Ok(agent_index)
-    }
-
-    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
     }
 }
 

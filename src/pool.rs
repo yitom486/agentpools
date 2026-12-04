@@ -1,4 +1,4 @@
-use crate::lease::{LeaseCommand, LeaseReady};
+use crate::lease::{LeaseCommand, LeaseReady, LeaseReply, LeaseSender};
 use crate::{
     AcquireError, AgentBackend, AgentSession, BuildError, CancellationToken, LeaseHandle,
     SessionLease, TaskError,
@@ -23,6 +23,14 @@ impl Default for PoolConfig {
             max_queued: 128,
         }
     }
+}
+
+/// Whether a later lease on a worker inherits its prior conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionPolicy {
+    #[default]
+    Fresh,
+    Reuse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +60,7 @@ pub struct PoolStatus {
 struct LeaseRequest<B: AgentBackend> {
     target: Option<usize>,
     cancellation: CancellationToken,
-    result: mpsc::Sender<Result<LeaseReady<B>, AcquireError<B::Error>>>,
+    result: LeaseSender<B>,
 }
 
 struct Queue<B: AgentBackend> {
@@ -68,6 +76,7 @@ struct Shared<B: AgentBackend> {
     active_ask_tokens: Mutex<Vec<Option<CancellationToken>>>,
     max_queued: usize,
     agent_count: usize,
+    session_policy: SessionPolicy,
 }
 
 struct WorkerAgent<B: AgentBackend> {
@@ -75,8 +84,8 @@ struct WorkerAgent<B: AgentBackend> {
     session_config: Arc<B::Config>,
 }
 
-/// A persistent, bounded pool. Sessions start lazily, one per busy worker,
-/// and are reused for later leases assigned to that worker.
+/// A persistent, bounded pool. Sessions start lazily and persist within a
+/// lease. Reusing a conversation across leases requires `SessionPolicy::Reuse`.
 pub struct AgentPool<B: AgentBackend> {
     shared: Arc<Shared<B>>,
     workers: Vec<JoinHandle<Option<B::Error>>>,
@@ -87,6 +96,15 @@ impl<B: AgentBackend> AgentPool<B> {
         backend: B,
         session_config: B::Config,
         config: PoolConfig,
+    ) -> Result<Self, BuildError> {
+        Self::new_with_policy(backend, session_config, config, SessionPolicy::Fresh)
+    }
+
+    pub fn new_with_policy(
+        backend: B,
+        session_config: B::Config,
+        config: PoolConfig,
+        session_policy: SessionPolicy,
     ) -> Result<Self, BuildError> {
         if config.workers == 0 || config.max_queued == 0 {
             return Err(BuildError::InvalidConfig);
@@ -99,13 +117,21 @@ impl<B: AgentBackend> AgentPool<B> {
                 session_config: Arc::clone(&session_config),
             })
             .collect();
-        Self::start(agents, config.max_queued)
+        Self::start(agents, config.max_queued, session_policy)
     }
 
     /// Start one worker per supplied Agent and configuration pair. This can
     /// mix profiles or model settings within an adapter. Protocols with
     /// different Rust types can be wrapped by a caller-defined enum adapter.
     pub fn with_agents(agents: Vec<(B, B::Config)>, max_queued: usize) -> Result<Self, BuildError> {
+        Self::with_agents_and_policy(agents, max_queued, SessionPolicy::Fresh)
+    }
+
+    pub fn with_agents_and_policy(
+        agents: Vec<(B, B::Config)>,
+        max_queued: usize,
+        session_policy: SessionPolicy,
+    ) -> Result<Self, BuildError> {
         if agents.is_empty() || max_queued == 0 {
             return Err(BuildError::InvalidConfig);
         }
@@ -116,10 +142,14 @@ impl<B: AgentBackend> AgentPool<B> {
                 session_config: Arc::new(session_config),
             })
             .collect();
-        Self::start(agents, max_queued)
+        Self::start(agents, max_queued, session_policy)
     }
 
-    fn start(agents: Vec<WorkerAgent<B>>, max_queued: usize) -> Result<Self, BuildError> {
+    fn start(
+        agents: Vec<WorkerAgent<B>>,
+        max_queued: usize,
+        session_policy: SessionPolicy,
+    ) -> Result<Self, BuildError> {
         let agent_count = agents.len();
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
@@ -132,6 +162,7 @@ impl<B: AgentBackend> AgentPool<B> {
             active_ask_tokens: Mutex::new(vec![None; agent_count]),
             max_queued,
             agent_count,
+            session_policy,
         });
         let mut pool = Self {
             shared,
@@ -193,27 +224,54 @@ impl<B: AgentBackend> AgentPool<B> {
         if target.is_some_and(|index| index >= self.shared.agent_count) {
             return Err(AcquireError::NoSuchAgent);
         }
-        if queue.jobs.len() >= self.shared.max_queued {
+        if queue
+            .jobs
+            .iter()
+            .filter(|job| !job.cancellation.is_cancelled())
+            .count()
+            >= self.shared.max_queued
+        {
             return Err(AcquireError::QueueFull);
         }
-        let cancellation = CancellationToken::default();
-        let (sender, result) = mpsc::channel();
+        let (reply, result) = LeaseReply::channel();
+        let weak_reply = Arc::downgrade(&reply);
+        let weak_shared = Arc::downgrade(&self.shared);
+        let cancellation = CancellationToken::with_hook(move |token| {
+            let removed = weak_shared.upgrade().and_then(|shared| {
+                let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let pos = queue
+                    .jobs
+                    .iter()
+                    .position(|job| job.cancellation.same_request(token))?;
+                queue.jobs.remove(pos)
+            });
+            // Completing a removed request may wake arbitrary caller code. Do
+            // so only once the queue lock has been released.
+            if let Some(reply) = weak_reply.upgrade() {
+                reply.notify_cancelled();
+            }
+            drop(removed);
+        });
         queue.jobs.push_back(LeaseRequest {
             target,
             cancellation: cancellation.clone(),
-            result: sender,
+            result,
         });
         self.shared.ready.notify_all();
         Ok(LeaseHandle {
             cancellation: Some(cancellation),
-            result,
+            reply,
         })
     }
 
     pub fn status(&self) -> PoolStatus {
         let queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         PoolStatus {
-            queued: queue.jobs.len(),
+            queued: queue
+                .jobs
+                .iter()
+                .filter(|job| !job.cancellation.is_cancelled())
+                .count(),
             active: self.shared.active.load(Ordering::Acquire),
             closed: queue.closed,
         }
@@ -229,21 +287,26 @@ impl<B: AgentBackend> AgentPool<B> {
                 .shared
                 .active_ask_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for token in tokens.iter().flatten() {
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for token in tokens.into_iter().flatten() {
                 token.cancel();
             }
         }
-        {
+        let pending = {
             let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             queue.closed = true;
-            if matches!(mode, ShutdownMode::CancelPending | ShutdownMode::Force) {
-                for request in queue.jobs.drain(..) {
-                    request.cancellation.cancel();
-                    let _ = request.result.send(Err(AcquireError::Cancelled));
-                }
-            }
+            let pending = if matches!(mode, ShutdownMode::CancelPending | ShutdownMode::Force) {
+                std::mem::take(&mut queue.jobs)
+            } else {
+                VecDeque::new()
+            };
             self.shared.ready.notify_all();
+            pending
+        };
+        for request in pending {
+            request.cancellation.cancel();
+            request.result.send(Err(AcquireError::Cancelled));
         }
         let mut report = ShutdownReport {
             close_errors: Vec::new(),
@@ -264,6 +327,11 @@ impl<B: AgentBackend> Drop for AgentPool<B> {
     fn drop(&mut self) {
         let _ = self.shutdown(ShutdownMode::CancelPending);
     }
+}
+
+struct ReleaseAck<E> {
+    sender: mpsc::Sender<Option<E>>,
+    close_error: Option<E>,
 }
 
 fn worker<B: AgentBackend>(
@@ -294,7 +362,7 @@ fn worker<B: AgentBackend>(
         let release_ack = run_lease(&shared, &agent, &mut session, index, work);
         shared.active.fetch_sub(1, Ordering::AcqRel);
         if let Some(ack) = release_ack {
-            let _ = ack.send(());
+            let _ = ack.sender.send(ack.close_error);
         }
     }
     session.and_then(|mut session| session.close().err())
@@ -306,35 +374,30 @@ fn run_lease<B: AgentBackend>(
     session: &mut Option<B::Session>,
     index: usize,
     request: LeaseRequest<B>,
-) -> Option<mpsc::Sender<()>> {
+) -> Option<ReleaseAck<B::Error>> {
     if shared.force_shutdown.load(Ordering::Acquire) || request.cancellation.is_cancelled() {
-        let _ = request.result.send(Err(AcquireError::Cancelled));
+        request.result.send(Err(AcquireError::Cancelled));
         return None;
     }
     if session.is_none() {
         match agent.backend.open(&agent.session_config) {
             Ok(opened) => *session = Some(opened),
             Err(error) => {
-                let _ = request.result.send(Err(AcquireError::Open(error)));
+                request.result.send(Err(AcquireError::Open(error)));
                 return None;
             }
         }
     }
     if shared.force_shutdown.load(Ordering::Acquire) || request.cancellation.is_cancelled() {
-        let _ = request.result.send(Err(AcquireError::Cancelled));
+        request.result.send(Err(AcquireError::Cancelled));
         return None;
     }
     let (commands, receiver) = mpsc::channel();
-    if request
-        .result
-        .send(Ok(LeaseReady {
-            agent_index: index,
-            commands,
-        }))
-        .is_err()
-    {
-        return None;
-    }
+    request.result.send(Ok(LeaseReady {
+        agent_index: index,
+        commands,
+        reuse_session: shared.session_policy == SessionPolicy::Reuse,
+    }));
     loop {
         if shared.force_shutdown.load(Ordering::Acquire) {
             return None;
@@ -406,13 +469,25 @@ fn run_lease<B: AgentBackend>(
                 let _ = completed.send(close_err);
             }
             Ok(LeaseCommand::Release { reset, completed }) => {
-                if reset && let Some(mut s) = session.take() {
-                    let _ = s.close();
-                }
-                return completed;
+                let close_error = if reset {
+                    session.take().and_then(|mut session| session.close().err())
+                } else {
+                    None
+                };
+                return completed.map(|sender| ReleaseAck {
+                    sender,
+                    close_error,
+                });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if shared.session_policy == SessionPolicy::Fresh
+                    && let Some(mut stale) = session.take()
+                {
+                    let _ = stale.close();
+                }
+                return None;
+            }
         }
     }
 }

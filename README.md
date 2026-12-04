@@ -1,7 +1,7 @@
 # agentpools
 
 > **专为 AI Agent（智能体）打造的多轮独占式会话池与调度引擎**  
-> 像管理数据库连接一样管理你的本地/云端 Agent，完美支持**多轮交互、本地校验、会话热复用与跨语言调用**。  
+> 像管理数据库连接一样管理你的本地/云端 Agent，支持**多轮交互、本地校验、进程热复用与跨语言调用**。
 > 适用于 Rust、Node.js (`npm`) 与 Python (`pip`)，支持 Windows、Linux 与 macOS 全平台。
 
 ---
@@ -17,7 +17,7 @@
 ### `agentpools` 的解法：“独占长租约（Lease）”模型
 - 🎯 **租用（Acquire）**：任务开始时租下一个 Worker，这个 Worker 及背后的 Agent 进程就**完全属于你**；
 - 🔄 **多轮交互（Multi-turn）**：你在两次提问之间，哪怕本地卡住校验 10 秒钟，别人也抢不走这个 Worker；
-- ⚡ **热复用（Reuse）**：任务搞定调用 `finish()` 释放后，Agent 进程保持热启动状态，立刻借给下一个任务，零冷启动开销；
+- ⚡ **进程热复用与会话复用分开**：同一租约内保留上下文；默认归还后关闭旧会话，下一个任务从新会话开始。API v2 的 `sharedProcess: true` 可在兼容的 ACP/Codex 进程中继续开新会话。要跨租约继承历史，显式设置 `reuseSession: true`；
 - 🛡️ **智能容错**：遇到 API 限流等普通错误保留会话；遇到进程崩溃或断连自动在原槽位透明重建。
 
 ---
@@ -148,8 +148,8 @@ pool.shutdown(ShutdownMode::Drain);
    - 传统取消只是在宿主端提前返回，后台子进程依然在疯狂消耗 Token；
    - `agentpools` 在调用取消时，会真正向子进程下发协议级取消信号（Codex 的 `turn/interrupt`、Pi 的 `abort`、ACP 的 `session/cancel`），不浪费 GPU 算力。
 4. **支持 ACP 共享进程模式（省内存）**：
-   - 默认模式：每个 Worker 启动一个独立进程（进程级绝对隔离）；
-   - 共享模式：当 Agent 自身支持多会话时，多个 Worker 可共享同一个长驻进程的 stdio 连接，通过 `sessionId` 多路复用，节省数十倍内存。
+   - 默认模式：每个 Worker 使用独立进程；这不是权限沙箱；
+   - 共享模式：当 Agent 自身支持多会话时，多个 Worker 可共享同一个长驻进程的 stdio 连接，通过 `sessionId` 多路复用。内存收益取决于运行时和负载。
 
 ---
 

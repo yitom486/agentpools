@@ -17,6 +17,9 @@
 
 ## 2. 统一配置参考格式
 
+- `reuseSession`（默认 `false`，API v1/v2）：仅显式开启才让同一 Worker 的下一份租约继承旧会话。不同租约若用于不同任务，保持关闭。
+- `sharedProcess`（默认 `false`，API v2）：兼容的 ACP/Codex Workers 可共享常驻子进程，仍各自创建独立会话；Pi RPC 不参与。未开启共享且未继承会话时，下次租借会重新启动独立子进程。
+
 ```json
 {
   "apiVersion": 2,

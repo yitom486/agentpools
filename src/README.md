@@ -58,6 +58,8 @@ flowchart TD
 如果用普通线程池，中间校验期间 Agent 进程可能被其他并发请求抢走，导致多轮上下文彻底混乱。  
 **在 `agentpools` 中：** 调用方获得 [`SessionLease`](lease.rs) 后，该 Worker 在调用 `finish()` 之前**绝对独占**。无论是连续发多次 `ask()` 还是在中间停顿做耗时业务校验，任何其他任务都无法插队。
 
+默认 `SessionPolicy::Fresh`：归还或丢弃租约会关闭旧会话，下一份租约不继承其历史。可信的同一工作流若确实需要跨租约继续同一对话，用 `AgentPool::new_with_policy` 或 `AgentPool::with_agents_and_policy` 显式选 `SessionPolicy::Reuse`。进程是否继续热启动取决于协议适配器；共享 ACP/Codex 可在原进程中开启新会话。
+
 ### ② 极致的锁粒度（Fine-grained Locking）
 - 队列内部的 `Mutex<Queue>` **仅用于保护极短瞬间的入队、出队和计数器更新**。
 - Worker 取出任务后，在执行长达数分钟的 LLM 流式交互和调用方校验时，**完全不持有队列锁**。
