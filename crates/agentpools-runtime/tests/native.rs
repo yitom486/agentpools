@@ -604,3 +604,191 @@ fn streaming_works_across_codex_pi_and_acp_and_early_close_cancels() {
         assert!(pool.shutdown(ShutdownMode::Drain).close_errors.is_empty());
     }
 }
+
+#[test]
+fn acp_engine_defaults_to_shared_and_allows_explicit_multiprocess_override() {
+    use agentpools::ShutdownMode;
+    use std::collections::BTreeSet;
+
+    let runtime_mock = env!("CARGO_BIN_EXE_mock_runtime");
+    let cwd = std::env::current_dir().unwrap();
+
+    // 1. Default sharedProcess (omitted => true): 2 workers share 1 PID and run concurrently.
+    let shared_log = std::env::temp_dir().join(format!(
+        "agentpools-runtime-eng-shared-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&shared_log);
+    let default_opts = json!({
+        "apiVersion": 2,
+        "maxQueued": 4,
+        "agents": [
+            {
+                "runtime": "acpEngine",
+                "program": runtime_mock,
+                "args": ["acp-engine"],
+                "cwd": cwd,
+                "engineRuntime": "codex-acp",
+                "env": { "AGENTPOOLS_MOCK_LOG": shared_log }
+            },
+            {
+                "runtime": "acpEngine",
+                "program": runtime_mock,
+                "args": ["acp-engine"],
+                "cwd": cwd,
+                "engineRuntime": "codex-acp",
+                "env": { "AGENTPOOLS_MOCK_LOG": shared_log }
+            }
+        ]
+    });
+    let mut pool = build_pool(&default_opts.to_string()).unwrap();
+    let mut w0 = pool.acquire_to(0).unwrap();
+    let mut w1 = pool.acquire_to(1).unwrap();
+    let (r0, r1) = std::thread::scope(|s| {
+        let h0 = s.spawn(|| w0.ask(RuntimePrompt::text("sleep:200:one")).unwrap());
+        let h1 = s.spawn(|| w1.ask(RuntimePrompt::text("sleep:200:two")).unwrap());
+        (h0.join().unwrap(), h1.join().unwrap())
+    });
+    assert_eq!(r0.text, "eng:one");
+    assert_eq!(r1.text, "eng:two");
+    w0.finish().unwrap();
+    w1.finish().unwrap();
+    assert!(pool.shutdown(ShutdownMode::Drain).close_errors.is_empty());
+
+    let shared_entries: Vec<serde_json::Value> = std::fs::read_to_string(&shared_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let shared_pids: BTreeSet<u64> = shared_entries
+        .iter()
+        .filter_map(|e| e["pid"].as_u64())
+        .collect();
+    assert_eq!(shared_pids.len(), 1);
+    let _ = std::fs::remove_file(shared_log);
+
+    // 2. Explicit pool-level sharedProcess: false isolates into 2 processes.
+    let iso_log = std::env::temp_dir().join(format!(
+        "agentpools-runtime-eng-iso-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&iso_log);
+    let iso_opts = json!({
+        "apiVersion": 2,
+        "sharedProcess": false,
+        "agents": [
+            {
+                "runtime": "acpEngine",
+                "program": runtime_mock,
+                "args": ["acp-engine"],
+                "cwd": cwd,
+                "engineRuntime": "codex-acp",
+                "env": { "AGENTPOOLS_MOCK_LOG": iso_log }
+            },
+            {
+                "runtime": "acpEngine",
+                "program": runtime_mock,
+                "args": ["acp-engine"],
+                "cwd": cwd,
+                "engineRuntime": "codex-acp",
+                "env": { "AGENTPOOLS_MOCK_LOG": iso_log }
+            }
+        ]
+    });
+    let mut iso_pool = build_pool(&iso_opts.to_string()).unwrap();
+    let mut i0 = iso_pool.acquire_to(0).unwrap();
+    let mut i1 = iso_pool.acquire_to(1).unwrap();
+    assert_eq!(i0.ask(RuntimePrompt::text("a")).unwrap().text, "eng:a");
+    assert_eq!(i1.ask(RuntimePrompt::text("b")).unwrap().text, "eng:b");
+    i0.finish().unwrap();
+    i1.finish().unwrap();
+    assert!(
+        iso_pool
+            .shutdown(ShutdownMode::Drain)
+            .close_errors
+            .is_empty()
+    );
+
+    let iso_entries: Vec<serde_json::Value> = std::fs::read_to_string(&iso_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let iso_pids: BTreeSet<u64> = iso_entries
+        .iter()
+        .filter_map(|e| e["pid"].as_u64())
+        .collect();
+    assert_eq!(iso_pids.len(), 2);
+    let _ = std::fs::remove_file(iso_log);
+
+    // 3. Per-agent sharedProcess: false + codexAppServer mixed pool + unified MCP normalization.
+    let mixed_log = std::env::temp_dir().join(format!(
+        "agentpools-runtime-eng-mixed-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&mixed_log);
+    let mixed_opts = json!({
+        "apiVersion": 2,
+        "agents": [
+            {
+                "runtime": "acpEngine",
+                "program": runtime_mock,
+                "args": ["acp-engine"],
+                "cwd": cwd,
+                "engineRuntime": "codex-acp",
+                "mcpServers": {
+                    "sqlite": { "command": "uvx", "args": ["mcp-server-sqlite"] }
+                },
+                "env": { "AGENTPOOLS_MOCK_LOG": mixed_log }
+            },
+            {
+                "runtime": "acpEngine",
+                "program": runtime_mock,
+                "args": ["acp-engine"],
+                "cwd": cwd,
+                "engineRuntime": "codex-acp",
+                "sharedProcess": false,
+                "env": { "AGENTPOOLS_MOCK_LOG": mixed_log }
+            },
+            {
+                "runtime": "codexAppServer",
+                "program": runtime_mock,
+                "args": ["codex"],
+                "cwd": cwd
+            }
+        ]
+    });
+    let mut mixed_pool = build_pool(&mixed_opts.to_string()).unwrap();
+    let mut m0 = mixed_pool.acquire_to(0).unwrap();
+    let mut m1 = mixed_pool.acquire_to(1).unwrap();
+    let mut m2 = mixed_pool.acquire_to(2).unwrap();
+    assert_eq!(m0.ask(RuntimePrompt::text("s")).unwrap().text, "eng:s");
+    assert_eq!(m1.ask(RuntimePrompt::text("p")).unwrap().text, "eng:p");
+    assert_eq!(m2.ask(RuntimePrompt::text("c")).unwrap().text, "codex:c:1");
+    m0.finish().unwrap();
+    m1.finish().unwrap();
+    m2.finish().unwrap();
+    assert!(
+        mixed_pool
+            .shutdown(ShutdownMode::Drain)
+            .close_errors
+            .is_empty()
+    );
+
+    let mixed_entries: Vec<serde_json::Value> = std::fs::read_to_string(&mixed_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mixed_pids: BTreeSet<u64> = mixed_entries
+        .iter()
+        .filter_map(|e| e["pid"].as_u64())
+        .collect();
+    assert_eq!(mixed_pids.len(), 2);
+    let open_entry = mixed_entries
+        .iter()
+        .find(|e| e["method"] == "session/open")
+        .unwrap();
+    assert_eq!(open_entry["params"]["mcpServers"][0]["name"], "sqlite");
+    let _ = std::fs::remove_file(mixed_log);
+}

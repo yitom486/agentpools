@@ -14,11 +14,16 @@ fn emit(value: Value) {
 
 fn main() {
     let mode = std::env::args().nth(1).expect("mock mode");
+    let pid = std::process::id();
     let mut count = 0;
     let mut thread_count = 0;
     let mut acp_session_count = 0;
     let mut pending_waits: HashMap<String, Arc<(Mutex<bool>, Condvar)>> = HashMap::new();
     let acp_log = std::env::var("AGENTPOOLS_MOCK_LOG").ok();
+    if mode == "acp-engine" {
+        run_acp_engine_mock(pid, acp_log);
+        return;
+    }
     for line in io::stdin().lock().lines() {
         let raw_line = line.unwrap();
         let message: Value = serde_json::from_str(&raw_line).unwrap();
@@ -236,6 +241,133 @@ fn main() {
             emit(json!({"type":"agent_settled"}));
         } else if message["type"] == "abort" {
             emit(json!({"type":"agent_settled"}));
+        }
+    }
+}
+
+fn run_acp_engine_mock(pid: u32, log_path: Option<String>) {
+    use std::fs::OpenOptions;
+
+    emit(json!({
+        "jsonrpc": "2.0",
+        "method": "ready",
+        "params": { "version": "0.4.4", "platform": "mock", "pid": pid }
+    }));
+
+    let mut session_count = 0_u64;
+    for line in io::stdin().lock().lines() {
+        let raw_line = match line {
+            Ok(line) => line,
+            Err(_) => break,
+        };
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut message) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(path) = &log_path {
+            message["pid"] = json!(pid);
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let line = format!("{message}\n");
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+            continue;
+        };
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        match method {
+            "client/connect" => emit(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "success": true,
+                    "status": "connected",
+                    "initResponse": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "sessionCapabilities": { "close": {}, "delete": {} }
+                        }
+                    }
+                }
+            })),
+            "session/open" => {
+                session_count += 1;
+                emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "sessionId": format!("rt-{pid}-s-{session_count}"),
+                        "configOptions": [{ "id": "model", "currentValue": "default" }]
+                    }
+                }));
+            }
+            "session/prompt" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = params
+                    .get("promptText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(rest) = text.strip_prefix("sleep:") {
+                    let mut parts = rest.splitn(2, ':');
+                    let ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(100);
+                    let label = parts.next().unwrap_or("").to_string();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        emit(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("eng:{label}") }
+                                }
+                            }
+                        }));
+                        emit(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "result": { "stopReason": "end_turn" } }
+                        }));
+                    });
+                } else {
+                    emit(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("eng:{text}") }
+                            }
+                        }
+                    }));
+                    emit(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "result": { "stopReason": "end_turn" } }
+                    }));
+                }
+            }
+            "session/delete" | "session/close" | "client/disconnect" => {
+                emit(json!({ "jsonrpc": "2.0", "id": id, "result": { "success": true } }));
+            }
+            _ => emit(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method {method} not found") }
+            })),
         }
     }
 }

@@ -19,6 +19,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentpools-acp-engine"
+version = "0.1.10"
+dependencies = [
+ "agentpools",
+ "agentpools-transport",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agentpools-codex"
 version = "0.1.10"
 dependencies = [
@@ -56,6 +66,7 @@ version = "0.1.10"
 dependencies = [
  "agentpools",
  "agentpools-acp",
+ "agentpools-acp-engine",
  "agentpools-codex",
  "agentpools-transport",
  "serde",

@@ -154,6 +154,50 @@ export interface CodexAppServerAgentOptions {
   ephemeral?: boolean
 }
 
+export interface AcpEngineTimeouts {
+  handshakeMs?: number
+  promptMs?: number
+  closeMs?: number
+  promptIdleMs?: number
+}
+
+export interface AcpEngineAgentOptions {
+  runtime: 'acpEngine'
+  program?: string
+  args?: string[]
+  env?: Record<string, string>
+  cwd: string
+  engineRuntime?: string
+  customCommand?: string | null
+  customArgs?: string[]
+  dataDir?: string | null
+  proxy?: Record<string, unknown> | null
+  resources?: Record<string, unknown> | null
+  hostCapabilities?: Record<string, unknown> | null
+  terminalEnv?: Record<string, unknown> | null
+  maxReadBytes?: number | null
+  terminalOutputByteLimit?: number | null
+  authMethod?: string | null
+  mcpServers?: unknown[] | Record<string, unknown>
+  trustedMcpTools?: Array<{ serverName: string; tools: '*' | string[] }> | null
+  resumeSessionId?: string | null
+  restorePolicy?: 'restore-or-create' | 'restore-only' | null
+  codeMode?: boolean | null
+  suppressReplayUpdates?: boolean | null
+  nativeOptions?: Record<string, unknown> | null
+  model?: string | null
+  effort?: string | null
+  mode?: string | null
+  configOptions?: Record<string, string | boolean>
+  timeouts?: AcpEngineTimeouts
+  inheritStderr?: boolean
+  /** Answer permission requests without a user (respects nonAutoApprovable). Default false. */
+  autoApprovePermissions?: boolean
+  ephemeral?: boolean
+  /** Override pool-level sharedProcess for this worker. Defaults to true when omitted. */
+  sharedProcess?: boolean | null
+}
+
 export interface PiRpcAgentOptions {
   runtime: 'piRpc'
   program: string
@@ -166,6 +210,7 @@ export interface PiRpcAgentOptions {
 
 export type RuntimeAgentOptions =
   | ({ runtime: 'acp' } & AcpAgentOptions)
+  | AcpEngineAgentOptions
   | CodexAppServerAgentOptions
   | PiRpcAgentOptions
 
@@ -173,5 +218,10 @@ export interface MultiRuntimePoolOptions {
   apiVersion: 2
   agents: RuntimeAgentOptions[]
   maxQueued?: number
+  /**
+   * Process-sharing mode across workers.
+   * Defaults to `true` (shared single-process multi-thread) for `acpEngine` (overridable per agent),
+   * and `false` (1:1 isolated processes) for `acp` and `codexAppServer`.
+   */
   sharedProcess?: boolean
 }

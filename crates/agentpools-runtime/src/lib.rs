@@ -19,6 +19,12 @@ use agentpools_acp::{
     AcpAgentOptions, AcpBackend, AcpConfig, AcpError, AcpPoolOptions, AcpPrompt, AcpResponse,
     AcpSession, SharedAcpBackend, SharedAcpSession, shared_process_profile_mismatch,
 };
+pub use agentpools_acp_engine::{
+    AcpEngineAgentOptions, AcpEngineBackend, AcpEngineConfig, AcpEngineError,
+    AcpEnginePermissionHandler, AcpEnginePoolBuildError, AcpEnginePoolOptions, AcpEnginePrompt,
+    AcpEngineResponse, AcpEngineSession, AcpEngineTimeoutOptions, SharedAcpEngineBackend,
+    SharedAcpEngineSession,
+};
 pub use agentpools_codex::{
     CodexBackend, CodexConfig, CodexError, CodexPrompt, CodexResponse, CodexSession,
     SharedCodexBackend, SharedCodexSession,
@@ -87,9 +93,20 @@ impl From<CodexResponse> for RuntimeResponse {
     }
 }
 
+impl From<AcpEngineResponse> for RuntimeResponse {
+    fn from(response: AcpEngineResponse) -> Self {
+        Self {
+            text: response.text,
+            stop_reason: response.stop_reason,
+            usage: response.usage,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RuntimeError {
     Acp(AcpError),
+    AcpEngine(AcpEngineError),
     Spawn(io::Error),
     Io(io::Error),
     Protocol(String),
@@ -104,6 +121,7 @@ impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Acp(error) => write!(f, "{error}"),
+            Self::AcpEngine(error) => write!(f, "{error}"),
             Self::Spawn(error) => write!(f, "cannot start agent runtime: {error}"),
             Self::Io(error) => write!(f, "agent runtime I/O failed: {error}"),
             Self::Protocol(error) => write!(f, "agent runtime protocol failed: {error}"),
@@ -123,6 +141,7 @@ impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Acp(error) => Some(error),
+            Self::AcpEngine(error) => Some(error),
             Self::Spawn(error) | Self::Io(error) => Some(error),
             _ => None,
         }
@@ -295,6 +314,8 @@ impl NativeConfig {
 pub enum RuntimeConfig {
     Acp(AcpConfig),
     SharedAcp(SharedAcpBackend, AcpConfig),
+    AcpEngine(AcpEngineConfig),
+    SharedAcpEngine(SharedAcpEngineBackend, AcpEngineConfig),
     Native(NativeConfig),
     SharedCodex(SharedCodexBackend, CodexConfig),
 }
@@ -302,6 +323,8 @@ pub enum RuntimeConfig {
 pub enum RuntimeSession {
     Acp(AcpSession),
     SharedAcp(SharedAcpSession),
+    AcpEngine(AcpEngineSession),
+    SharedAcpEngine(SharedAcpEngineSession),
     Codex(CodexSession),
     SharedCodex(SharedCodexSession),
     Pi(PiSession),
@@ -349,6 +372,18 @@ impl RuntimeBackend {
             }
             .map(RuntimeSession::SharedAcp)
             .map_err(RuntimeError::Acp),
+            RuntimeConfig::AcpEngine(config) => match cancellation {
+                Some(token) => AcpEngineBackend.open_with_cancellation(config, token),
+                None => AcpEngineBackend.open(config),
+            }
+            .map(RuntimeSession::AcpEngine)
+            .map_err(RuntimeError::AcpEngine),
+            RuntimeConfig::SharedAcpEngine(backend, config) => match cancellation {
+                Some(token) => backend.open_with_cancellation(config, token),
+                None => backend.open(config),
+            }
+            .map(RuntimeSession::SharedAcpEngine)
+            .map_err(RuntimeError::AcpEngine),
             RuntimeConfig::Native(config) => match config.kind {
                 NativeKind::CodexAppServer => {
                     let codex_config = config.to_codex_config();
@@ -399,6 +434,28 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
                 )
                 .map(RuntimeResponse::from)
                 .map_err(RuntimeError::Acp),
+            Self::AcpEngine(session) => session
+                .run(
+                    AcpEnginePrompt {
+                        content: request.content,
+                        activity: request.activity,
+                        stream: request.stream,
+                    },
+                    cancellation,
+                )
+                .map(RuntimeResponse::from)
+                .map_err(RuntimeError::AcpEngine),
+            Self::SharedAcpEngine(session) => session
+                .run(
+                    AcpEnginePrompt {
+                        content: request.content,
+                        activity: request.activity,
+                        stream: request.stream,
+                    },
+                    cancellation,
+                )
+                .map(RuntimeResponse::from)
+                .map_err(RuntimeError::AcpEngine),
             Self::Codex(session) => session
                 .run(
                     CodexPrompt {
@@ -429,6 +486,8 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
         match self {
             Self::Acp(session) => session.close().map_err(RuntimeError::Acp),
             Self::SharedAcp(session) => session.close().map_err(RuntimeError::Acp),
+            Self::AcpEngine(session) => session.close().map_err(RuntimeError::AcpEngine),
+            Self::SharedAcpEngine(session) => session.close().map_err(RuntimeError::AcpEngine),
             Self::Codex(session) => session.close().map_err(RuntimeError::from),
             Self::SharedCodex(session) => session.close().map_err(RuntimeError::from),
             Self::Pi(session) => session.process.close(),
@@ -439,6 +498,12 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
         match (self, error) {
             (Self::Acp(session), RuntimeError::Acp(error)) => session.can_retry_after(error),
             (Self::SharedAcp(session), RuntimeError::Acp(error)) => session.can_retry_after(error),
+            (Self::AcpEngine(session), RuntimeError::AcpEngine(error)) => {
+                session.can_retry_after(error)
+            }
+            (Self::SharedAcpEngine(session), RuntimeError::AcpEngine(error)) => {
+                session.can_retry_after(error)
+            }
             (_, RuntimeError::UnsupportedPrompt) => true,
             (Self::Codex(_), RuntimeError::Remote(_)) => true,
             (Self::SharedCodex(_), RuntimeError::Remote(_)) => true,
@@ -653,7 +718,7 @@ struct V2PoolOptions {
     #[serde(default = "default_max_queued")]
     max_queued: usize,
     #[serde(default)]
-    shared_process: bool,
+    shared_process: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -800,16 +865,18 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
             if options.api_version != 2 {
                 return Err("expected apiVersion 2".into());
             }
-            let shared_codex = if options.shared_process {
+            let legacy_shared = options.shared_process.unwrap_or(false);
+            let shared_codex = if legacy_shared {
                 Some(SharedCodexBackend::new())
             } else {
                 None
             };
-            let shared_acp = if options.shared_process {
+            let shared_acp = if legacy_shared {
                 Some(SharedAcpBackend::new())
             } else {
                 None
             };
+            let shared_acp_engine = SharedAcpEngineBackend::new();
             let mut acp_indices: Vec<usize> = Vec::new();
             let mut acp_configs: Vec<AcpConfig> = Vec::new();
             let mut slots: Vec<Option<RuntimeConfig>> = Vec::with_capacity(options.agents.len());
@@ -843,6 +910,32 @@ pub fn build_pool(config_json: &str) -> Result<AgentPool<RuntimeBackend>, String
                             slots.push(None);
                         } else {
                             slots.push(Some(RuntimeConfig::Acp(acp_config)));
+                        }
+                    }
+                    "acpEngine" => {
+                        if let Some(mcp) = value.get("mcpServers") {
+                            let parsed = parse_mcp_servers(mcp)
+                                .map_err(|error| format!("agent {index}: {error}"))?;
+                            let acp_mcp: Vec<Value> =
+                                parsed.iter().map(McpServer::to_acp_value).collect();
+                            value["mcpServers"] = Value::Array(acp_mcp);
+                        }
+                        let agent: AcpEngineAgentOptions = serde_json::from_value(value)
+                            .map_err(|error| format!("agent {index}: {error}"))?;
+                        let use_shared = agent
+                            .shared_process
+                            .or(options.shared_process)
+                            .unwrap_or(true);
+                        let engine_config = agent
+                            .into_config(index)
+                            .map_err(|error| error.to_string())?;
+                        if use_shared {
+                            slots.push(Some(RuntimeConfig::SharedAcpEngine(
+                                shared_acp_engine.clone(),
+                                engine_config,
+                            )));
+                        } else {
+                            slots.push(Some(RuntimeConfig::AcpEngine(engine_config)));
                         }
                     }
                     "codexAppServer" => {

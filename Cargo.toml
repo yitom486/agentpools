@@ -12,6 +12,7 @@ members = [
     ".",
     "crates/agentpools-transport",
     "crates/agentpools-acp",
+    "crates/agentpools-acp-engine",
     "crates/agentpools-codex",
     "crates/agentpools-runtime",
     "bindings/node",

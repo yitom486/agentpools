@@ -10,6 +10,7 @@ readme = "README.md"
 [dependencies]
 agentpools = { version = "0.1.10", path = "../.." }
 agentpools-acp = { version = "0.1.10", path = "../agentpools-acp" }
+agentpools-acp-engine = { version = "0.1.10", path = "../agentpools-acp-engine" }
 agentpools-codex = { version = "0.1.10", path = "../agentpools-codex" }
 agentpools-transport = { version = "0.1.10", path = "../agentpools-transport" }
 serde = { version = "1", features = ["derive"] }

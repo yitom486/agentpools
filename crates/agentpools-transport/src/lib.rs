@@ -1147,6 +1147,10 @@ impl SharedJsonProcess {
         stdin.flush().map_err(TransportError::Io)
     }
 
+    pub fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn begin_request(self: &Arc<Self>) -> (u64, PendingRequest) {
         self.begin_request_with_signal(None)
     }
@@ -1506,7 +1510,12 @@ mod tests {
             .expect_err("duplicate session must fail");
         assert!(dup_err.to_string().contains("reused active session id"));
 
+        let id1 = process.next_request_id();
         let (id, pending) = process.begin_request();
+        let id2 = process.next_request_id();
+        assert_ne!(id1, id);
+        assert_ne!(id, id2);
+        assert_ne!(id1, id2);
         assert!(process.pending.lock().unwrap().contains_key(&id));
         drop(pending);
         assert!(!process.pending.lock().unwrap().contains_key(&id));
