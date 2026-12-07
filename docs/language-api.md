@@ -63,6 +63,8 @@ flowchart LR
 - **`lease.ask(prompt)`**：
   - 在当前独占会话上执行一轮请求，返回 `{ text: string, stopReason: string }`。
   - 同一个 lease 可以多次调用 `ask()`，历史上下文自动保留。
+- **`lease.stream(prompt)`**：
+  - 返回异步流迭代器（Node.js `AsyncGenerator<StreamEvent, AgentResponse>` / Python `AsyncIterator[dict]`），实时产出 `turn_started`、`text_delta`、`thought_delta`、`tool_call`、`tool_call_update`、`usage`、`turn_ended`、`cancelled` 等事件；提前 `break` 会自动取消当前轮次并保持租约可继续复用。
 - **`lease.cancel()` / `lease.drainEvents()`（Python: `drain_events()`）**：
   - `cancel()` 向正在执行的底层会话发送协议级取消指令（空闲时调用为安全空操作；Python 中取消 `ask()` 协程任务也会自动触发底层取消）。
   - `drainEvents()` / `drain_events()` 非阻塞地取出当前轮次积累的活动心跳（`turn_started`、`activity`、`turn_ended`、`cancelled`），用于长时间调用的存活检测。

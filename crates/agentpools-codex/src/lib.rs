@@ -18,7 +18,10 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agentpools::{ActivitySink, AgentBackend, AgentSession, CancellationToken, record_activity};
+use agentpools::{
+    ActivitySink, AgentBackend, AgentSession, CancellationToken, StreamEvent, StreamSender,
+    emit_stream, record_activity,
+};
 use agentpools_transport::{JsonProcess, ProcessConfig, TransportError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -152,6 +155,9 @@ pub struct CodexPrompt {
     /// Never serialized: set by the runtime binding, not by prompt JSON.
     #[serde(skip)]
     pub activity: Option<ActivitySink>,
+    /// Real-time streaming event sink for this ask. Never serialized.
+    #[serde(skip)]
+    pub stream: Option<StreamSender>,
 }
 
 impl CodexPrompt {
@@ -159,7 +165,13 @@ impl CodexPrompt {
         Self {
             content: vec![json!({"type": "text", "text": text.into()})],
             activity: None,
+            stream: None,
         }
+    }
+
+    pub fn with_stream(mut self, stream: StreamSender) -> Self {
+        self.stream = Some(stream);
+        self
     }
 
     pub fn extract_text(&self) -> Result<String, CodexError> {
@@ -246,7 +258,15 @@ impl AgentBackend for CodexBackend {
     type Session = CodexSession;
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
-        CodexSession::open(config)
+        CodexSession::open_with_cancellation(config, None)
+    }
+
+    fn open_with_cancellation(
+        &self,
+        config: &Self::Config,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Session, Self::Error> {
+        CodexSession::open_with_cancellation(config, Some(cancellation))
     }
 }
 
@@ -260,7 +280,6 @@ pub struct CodexSession {
     close_timeout: Duration,
     closed: bool,
     effort: Option<String>,
-    activity: Option<ActivitySink>,
     /// `turn/start` request ids whose response wait was cancelled before the
     /// turn id arrived. Their late responses surface as stale events on the
     /// next turn; the turn id extracted then is interrupted immediately.
@@ -269,6 +288,16 @@ pub struct CodexSession {
 
 impl CodexSession {
     pub fn open(config: &CodexConfig) -> Result<Self, CodexError> {
+        Self::open_with_cancellation(config, None)
+    }
+
+    pub fn open_with_cancellation(
+        config: &CodexConfig,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, CodexError> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CodexError::Cancelled);
+        }
         let process_config = ProcessConfig {
             program: config.program.clone(),
             args: config.args.iter().map(OsString::from).collect(),
@@ -293,7 +322,7 @@ impl CodexSession {
                 }
             }
         }))?;
-        process.response(1, deadline, None)?;
+        process.response(1, deadline, cancellation)?;
         process.send(&json!({"method": "initialized", "params": {}}))?;
 
         let mut params = json!({
@@ -316,7 +345,7 @@ impl CodexSession {
             "method": "thread/start",
             "params": params
         }))?;
-        let result = process.response(2, deadline, None)?;
+        let result = process.response(2, deadline, cancellation)?;
         let thread_id = result
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -332,7 +361,6 @@ impl CodexSession {
             close_timeout: config.close_timeout,
             closed: false,
             effort: config.effort.clone(),
-            activity: None,
             abandoned_starts: Vec::new(),
         })
     }
@@ -375,7 +403,8 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
             return Err(CodexError::Protocol("session already closed".into()));
         }
         let text = request.extract_text()?;
-        self.activity = request.activity.clone();
+        let activity = request.activity;
+        let stream = request.stream;
         let id = self.next_id;
         self.next_id += 1;
         let mut turn_params = json!({
@@ -397,7 +426,8 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
                 // No turn id yet, so no `turn/interrupt` can be addressed.
                 // Remember the request: its late response is harvested on a
                 // later turn and interrupted once the turn id is known.
-                record_activity(&self.activity, "cancelled", None);
+                record_activity(&activity, "cancelled", None);
+                emit_stream(&stream, StreamEvent::cancelled(None));
                 self.abandoned_starts.push(id);
                 return Err(CodexError::Cancelled);
             }
@@ -408,9 +438,7 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
             .and_then(Value::as_str)
             .ok_or_else(|| CodexError::Protocol("turn/start returned no turn id".into()))?
             .to_owned();
-        record_activity(&self.activity, "turn_started", Some(turn_id.clone()));
-
-        let mut answer = String::new();
+        let mut observer = CodexTurnObserver::new(turn_id.clone(), activity, stream);
         let mut cancel_sent = false;
 
         loop {
@@ -425,7 +453,7 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
                         "turnId": turn_id
                     }
                 }));
-                record_activity(&self.activity, "cancelled", Some(turn_id.clone()));
+                observer.record_cancelled();
                 cancel_sent = true;
             }
 
@@ -442,13 +470,13 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
                             "turnId": turn_id
                         }
                     }));
-                    record_activity(&self.activity, "cancelled", Some(turn_id.clone()));
+                    observer.record_cancelled();
                     return Err(CodexError::Cancelled);
                 }
                 Err(error) => return Err(CodexError::from(error)),
             };
             if let Some(orphaned) = self.harvest_abandoned_start(&event) {
-                if let Some(turn_id) = orphaned {
+                if let Some(orphaned_turn_id) = orphaned {
                     let cancel_id = self.next_id;
                     self.next_id += 1;
                     let _ = self.process.send(&json!({
@@ -456,14 +484,13 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
                         "method": "turn/interrupt",
                         "params": {
                             "threadId": self.thread_id,
-                            "turnId": turn_id
+                            "turnId": orphaned_turn_id
                         }
                     }));
-                    record_activity(&self.activity, "cancelled", Some(turn_id));
+                    record_activity(observer.activity(), "cancelled", Some(orphaned_turn_id));
                 }
                 continue;
             }
-            record_activity(&self.activity, "activity", Some(turn_id.clone()));
 
             if event.get("id").is_some() && event.get("method").is_some() {
                 let method = event.get("method").and_then(Value::as_str).unwrap_or("?");
@@ -478,39 +505,8 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
                 )));
             }
 
-            match event.get("method").and_then(Value::as_str) {
-                Some("item/completed")
-                    if event
-                        .pointer("/params/turnId")
-                        .and_then(Value::as_str)
-                        .is_none_or(|val| val == turn_id) =>
-                {
-                    let item = &event["params"]["item"];
-                    if item["type"] == "agentMessage"
-                        && item["phase"].as_str().is_none_or(|p| p == "final_answer")
-                        && let Some(text) = item["text"].as_str()
-                    {
-                        answer = text.to_owned();
-                    }
-                }
-                Some("turn/completed")
-                    if event.pointer("/params/turn/id").and_then(Value::as_str)
-                        == Some(turn_id.as_str()) =>
-                {
-                    let turn = &event["params"]["turn"];
-                    if turn["status"] != "completed" {
-                        return Err(CodexError::Remote(turn["error"].to_string()));
-                    }
-                    if answer.is_empty() {
-                        return Err(CodexError::NoOutput);
-                    }
-                    record_activity(&self.activity, "turn_ended", Some(turn_id.clone()));
-                    return Ok(CodexResponse {
-                        text: answer,
-                        stop_reason: "completed".into(),
-                    });
-                }
-                _ => {}
+            if let Some(outcome) = observer.observe_event(&event) {
+                return outcome;
             }
         }
     }
@@ -547,5 +543,158 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for CodexSession {
 impl Drop for CodexSession {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+pub(crate) struct CodexTurnObserver {
+    turn_id: String,
+    answer: String,
+    streamed_answer: String,
+    saw_text_delta: bool,
+    activity: Option<ActivitySink>,
+    stream: Option<StreamSender>,
+}
+
+impl CodexTurnObserver {
+    pub(crate) fn new(
+        turn_id: String,
+        activity: Option<ActivitySink>,
+        stream: Option<StreamSender>,
+    ) -> Self {
+        record_activity(&activity, "turn_started", Some(turn_id.clone()));
+        emit_stream(&stream, StreamEvent::turn_started(Some(turn_id.clone())));
+        Self {
+            turn_id,
+            answer: String::new(),
+            streamed_answer: String::new(),
+            saw_text_delta: false,
+            activity,
+            stream,
+        }
+    }
+
+    pub(crate) fn activity(&self) -> &Option<ActivitySink> {
+        &self.activity
+    }
+
+    pub(crate) fn record_cancelled(&self) {
+        record_activity(&self.activity, "cancelled", Some(self.turn_id.clone()));
+        emit_stream(
+            &self.stream,
+            StreamEvent::cancelled(Some(self.turn_id.clone())),
+        );
+    }
+
+    fn matches_turn(&self, event: &Value) -> bool {
+        event
+            .pointer("/params/turnId")
+            .and_then(Value::as_str)
+            .is_none_or(|val| val == self.turn_id)
+    }
+
+    pub(crate) fn observe_event(
+        &mut self,
+        event: &Value,
+    ) -> Option<Result<CodexResponse, CodexError>> {
+        record_activity(&self.activity, "activity", Some(self.turn_id.clone()));
+
+        match event.get("method").and_then(Value::as_str) {
+            Some("item/agentMessage/delta") if self.matches_turn(event) => {
+                if let Some(delta) = event.pointer("/params/delta").and_then(Value::as_str) {
+                    self.saw_text_delta = true;
+                    self.streamed_answer.push_str(delta);
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::text_delta(Some(self.turn_id.clone()), delta),
+                    );
+                }
+            }
+            Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta")
+                if self.matches_turn(event) =>
+            {
+                if let Some(delta) = event.pointer("/params/delta").and_then(Value::as_str) {
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::thought_delta(Some(self.turn_id.clone()), delta),
+                    );
+                }
+            }
+            Some(method @ ("item/started" | "item/completed")) if self.matches_turn(event) => {
+                let item = &event["params"]["item"];
+                if method == "item/completed"
+                    && item["type"] == "agentMessage"
+                    && item["phase"].as_str().is_none_or(|p| p == "final_answer")
+                {
+                    if let Some(text) = item["text"].as_str() {
+                        self.answer = text.to_owned();
+                        if !self.saw_text_delta && !text.is_empty() {
+                            emit_stream(
+                                &self.stream,
+                                StreamEvent::text_delta(Some(self.turn_id.clone()), text),
+                            );
+                        }
+                    }
+                } else if let Some(item_type) = item.get("type").and_then(Value::as_str)
+                    && item_type != "agentMessage"
+                {
+                    let detail = item
+                        .get("command")
+                        .or_else(|| item.get("name"))
+                        .or_else(|| item.get("tool"))
+                        .and_then(Value::as_str)
+                        .map(|label| format!("{item_type}: {label}"))
+                        .unwrap_or_else(|| item_type.to_owned());
+                    let kind = if method == "item/started" {
+                        "tool_call"
+                    } else {
+                        "tool_call_update"
+                    };
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::tool_call(Some(self.turn_id.clone()), kind, detail),
+                    );
+                }
+            }
+            Some("thread/tokenUsage/updated") => {
+                if let Some(usage) = event
+                    .pointer("/params/tokenUsage")
+                    .or_else(|| event.pointer("/params/usage"))
+                    .filter(|value| !value.is_null())
+                {
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::usage_json(Some(self.turn_id.clone()), usage.to_string()),
+                    );
+                }
+            }
+            Some("turn/completed")
+                if event.pointer("/params/turn/id").and_then(Value::as_str)
+                    == Some(self.turn_id.as_str()) =>
+            {
+                let turn = &event["params"]["turn"];
+                if turn["status"] != "completed" {
+                    return Some(Err(CodexError::Remote(turn["error"].to_string())));
+                }
+                let final_text = if !self.answer.is_empty() {
+                    std::mem::take(&mut self.answer)
+                } else {
+                    std::mem::take(&mut self.streamed_answer)
+                };
+                if final_text.is_empty() {
+                    return Some(Err(CodexError::NoOutput));
+                }
+                record_activity(&self.activity, "turn_ended", Some(self.turn_id.clone()));
+                emit_stream(
+                    &self.stream,
+                    StreamEvent::turn_ended(Some(self.turn_id.clone()), Some("completed".into())),
+                );
+                return Some(Ok(CodexResponse {
+                    text: final_text,
+                    stop_reason: "completed".into(),
+                }));
+            }
+            _ => {}
+        }
+        None
     }
 }

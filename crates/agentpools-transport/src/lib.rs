@@ -7,12 +7,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use agentpools::CancellationToken;
+use agentpools::{CancellationToken, WakeSignal};
 use serde_json::Value;
 
 #[cfg(unix)]
@@ -181,7 +180,8 @@ pub struct StderrTail {
 #[derive(Default)]
 struct StderrBufferState {
     bytes: Mutex<VecDeque<u8>>,
-    finished: AtomicBool,
+    finished: Mutex<bool>,
+    finished_cv: Condvar,
 }
 
 impl StderrTail {
@@ -200,15 +200,39 @@ impl StderrTail {
     }
 
     fn mark_finished(&self) {
-        self.inner.finished.store(true, Ordering::Release);
+        let mut finished = self
+            .inner
+            .finished
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *finished = true;
+        self.inner.finished_cv.notify_all();
     }
 
     /// Returns the non-empty trailing stderr text, waiting briefly for the stderr reader to drain on exit.
     pub fn snapshot_settled(&self, wait: Duration) -> Option<String> {
         let deadline = Instant::now() + wait;
-        while !self.inner.finished.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        let mut finished = self
+            .inner
+            .finished
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while !*finished {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, timeout) = self
+                .inner
+                .finished_cv
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            finished = guard;
+            if timeout.timed_out() {
+                break;
+            }
         }
+        drop(finished);
         self.snapshot()
     }
 
@@ -394,7 +418,7 @@ impl Drop for ContainedChild {
 pub struct JsonProcess {
     stdin: Option<ChildStdin>,
     child: ContainedChild,
-    incoming: Receiver<Result<Value, String>>,
+    incoming: NotifyReceiver<Result<Value, String>>,
     pending: VecDeque<Value>,
     reader: Option<JoinHandle<()>>,
 }
@@ -551,6 +575,215 @@ const CHANNEL_CAPACITY: usize = 4096;
 /// Payload pushed to shared-process request waiters and session event streams.
 pub type SharedIncoming = Result<Value, String>;
 
+/// Error returned by [`NotifyReceiver::recv_until`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyRecvError {
+    Timeout,
+    Cancelled,
+    Disconnected,
+}
+
+/// Error returned by [`NotifyReceiver::try_recv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyTryRecvError {
+    Empty,
+    Disconnected,
+}
+
+/// Error returned by [`NotifySender::try_send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyTrySendError<T> {
+    Full(T),
+    Disconnected(T),
+}
+
+struct NotifyQueue<T> {
+    items: VecDeque<T>,
+    closed: bool,
+    senders: usize,
+    capacity: usize,
+    signal: Option<WakeSignal>,
+}
+
+/// Bounded sender backed by a `Condvar` and optional [`WakeSignal`].
+pub struct NotifySender<T> {
+    inner: Arc<(Mutex<NotifyQueue<T>>, Condvar)>,
+}
+
+/// Bounded receiver supporting cancellation-aware waits without polling.
+pub struct NotifyReceiver<T> {
+    inner: Arc<(Mutex<NotifyQueue<T>>, Condvar)>,
+}
+
+impl<T> fmt::Debug for NotifyReceiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotifyReceiver").finish_non_exhaustive()
+    }
+}
+
+pub fn notify_channel<T>(capacity: usize) -> (NotifySender<T>, NotifyReceiver<T>) {
+    notify_channel_with_signal(capacity, None)
+}
+
+pub fn notify_channel_with_signal<T>(
+    capacity: usize,
+    signal: Option<WakeSignal>,
+) -> (NotifySender<T>, NotifyReceiver<T>) {
+    let inner = Arc::new((
+        Mutex::new(NotifyQueue {
+            items: VecDeque::new(),
+            closed: false,
+            senders: 1,
+            capacity: capacity.max(1),
+            signal,
+        }),
+        Condvar::new(),
+    ));
+    (
+        NotifySender {
+            inner: Arc::clone(&inner),
+        },
+        NotifyReceiver { inner },
+    )
+}
+
+impl<T> Clone for NotifySender<T> {
+    fn clone(&self) -> Self {
+        let (lock, _) = &*self.inner;
+        let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+        queue.senders += 1;
+        drop(queue);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> Drop for NotifySender<T> {
+    fn drop(&mut self) {
+        let signal = {
+            let (lock, cv) = &*self.inner;
+            let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+            queue.senders = queue.senders.saturating_sub(1);
+            if queue.senders == 0 {
+                queue.closed = true;
+                cv.notify_all();
+                queue.signal.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(signal) = signal {
+            signal.notify();
+        }
+    }
+}
+
+impl<T> NotifySender<T> {
+    pub fn send(&self, item: T) -> Result<(), T> {
+        let signal = {
+            let (lock, cv) = &*self.inner;
+            let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+            while queue.items.len() >= queue.capacity && !queue.closed {
+                queue = cv.wait(queue).unwrap_or_else(|error| error.into_inner());
+            }
+            if queue.closed {
+                return Err(item);
+            }
+            queue.items.push_back(item);
+            cv.notify_all();
+            queue.signal.clone()
+        };
+        if let Some(signal) = signal {
+            signal.notify();
+        }
+        Ok(())
+    }
+
+    pub fn try_send(&self, item: T) -> Result<(), NotifyTrySendError<T>> {
+        let signal = {
+            let (lock, cv) = &*self.inner;
+            let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+            if queue.closed {
+                return Err(NotifyTrySendError::Disconnected(item));
+            }
+            if queue.items.len() >= queue.capacity {
+                return Err(NotifyTrySendError::Full(item));
+            }
+            queue.items.push_back(item);
+            cv.notify_all();
+            queue.signal.clone()
+        };
+        if let Some(signal) = signal {
+            signal.notify();
+        }
+        Ok(())
+    }
+}
+
+impl<T: Send + 'static> NotifyReceiver<T> {
+    pub fn try_recv(&self) -> Result<T, NotifyTryRecvError> {
+        let (lock, cv) = &*self.inner;
+        let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(item) = queue.items.pop_front() {
+            cv.notify_all();
+            return Ok(item);
+        }
+        if queue.closed {
+            Err(NotifyTryRecvError::Disconnected)
+        } else {
+            Err(NotifyTryRecvError::Empty)
+        }
+    }
+
+    pub fn recv_until(
+        &self,
+        deadline: Instant,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<T, NotifyRecvError> {
+        let _reg = cancellation.map(|token| {
+            let target = Arc::clone(&self.inner);
+            token.register(move || {
+                let (lock, cv) = &*target;
+                let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+                cv.notify_all();
+            })
+        });
+        let (lock, cv) = &*self.inner;
+        let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(NotifyRecvError::Cancelled);
+            }
+            if let Some(item) = queue.items.pop_front() {
+                cv.notify_all();
+                return Ok(item);
+            }
+            if queue.closed {
+                return Err(NotifyRecvError::Disconnected);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(NotifyRecvError::Timeout);
+            }
+            let (guard, _) = cv
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            queue = guard;
+        }
+    }
+}
+
+impl<T> Drop for NotifyReceiver<T> {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.inner;
+        let mut queue = lock.lock().unwrap_or_else(|error| error.into_inner());
+        queue.closed = true;
+        queue.items.clear();
+        cv.notify_all();
+    }
+}
+
 fn read_bounded_line(
     reader: &mut impl BufRead,
     out: &mut String,
@@ -600,7 +833,7 @@ impl JsonProcess {
             .take_stdout()
             .ok_or_else(|| TransportError::Protocol("missing child stdout pipe".into()))?;
 
-        let (sender, incoming) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (sender, incoming) = notify_channel(CHANNEL_CAPACITY);
         let reader = thread::Builder::new()
             .name("agentpools-transport-reader".into())
             .spawn(move || {
@@ -667,11 +900,21 @@ impl JsonProcess {
         if let Some(msg) = self.pending.pop_front() {
             return Ok(Some(msg));
         }
-        match self.incoming.recv_timeout(timeout) {
+        if timeout.is_zero() {
+            return match self.incoming.try_recv() {
+                Ok(Ok(msg)) => Ok(Some(msg)),
+                Ok(Err(err)) => Err(self.enrich_protocol_error(err)),
+                Err(NotifyTryRecvError::Empty) => Ok(None),
+                Err(NotifyTryRecvError::Disconnected) => {
+                    Err(self.enrich_protocol_error("process stdout closed"))
+                }
+            };
+        }
+        match self.incoming.recv_until(Instant::now() + timeout, None) {
             Ok(Ok(msg)) => Ok(Some(msg)),
             Ok(Err(err)) => Err(self.enrich_protocol_error(err)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
+            Err(NotifyRecvError::Timeout | NotifyRecvError::Cancelled) => Ok(None),
+            Err(NotifyRecvError::Disconnected) => {
                 Err(self.enrich_protocol_error("process stdout closed"))
             }
         }
@@ -698,24 +941,13 @@ impl JsonProcess {
         deadline: Instant,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Value, TransportError> {
-        loop {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return Err(TransportError::Cancelled);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(TransportError::Timeout);
-            }
-            match self
-                .incoming
-                .recv_timeout(remaining.min(Duration::from_millis(50)))
-            {
-                Ok(Ok(msg)) => return Ok(msg),
-                Ok(Err(err)) => return Err(self.enrich_protocol_error(err)),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.enrich_protocol_error("process stdout closed"));
-                }
+        match self.incoming.recv_until(deadline, cancellation) {
+            Ok(Ok(msg)) => Ok(msg),
+            Ok(Err(err)) => Err(self.enrich_protocol_error(err)),
+            Err(NotifyRecvError::Timeout) => Err(TransportError::Timeout),
+            Err(NotifyRecvError::Cancelled) => Err(TransportError::Cancelled),
+            Err(NotifyRecvError::Disconnected) => {
+                Err(self.enrich_protocol_error("process stdout closed"))
             }
         }
     }
@@ -776,8 +1008,8 @@ pub struct SharedJsonProcess {
     stderr: StderrTail,
     alive: AtomicBool,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, SyncSender<SharedIncoming>>>,
-    sessions: Mutex<HashMap<String, SyncSender<SharedIncoming>>>,
+    pending: Mutex<HashMap<u64, NotifySender<SharedIncoming>>>,
+    sessions: Mutex<HashMap<String, NotifySender<SharedIncoming>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     process_id: u32,
     route_key: fn(&Value) -> Option<&str>,
@@ -789,12 +1021,20 @@ pub struct SharedJsonProcess {
 pub struct PendingRequest {
     process: Arc<SharedJsonProcess>,
     id: u64,
-    receiver: Receiver<SharedIncoming>,
+    receiver: NotifyReceiver<SharedIncoming>,
 }
 
 impl PendingRequest {
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<SharedIncoming, RecvTimeoutError> {
-        self.receiver.recv_timeout(timeout)
+    pub fn try_recv(&self) -> Result<SharedIncoming, NotifyTryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    pub fn recv_until(
+        &self,
+        deadline: Instant,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<SharedIncoming, NotifyRecvError> {
+        self.receiver.recv_until(deadline, cancellation)
     }
 }
 
@@ -869,8 +1109,16 @@ impl SharedJsonProcess {
     pub fn register_session(
         &self,
         session_id: &str,
-    ) -> Result<Receiver<SharedIncoming>, TransportError> {
-        let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    ) -> Result<NotifyReceiver<SharedIncoming>, TransportError> {
+        self.register_session_with_signal(session_id, None)
+    }
+
+    pub fn register_session_with_signal(
+        &self,
+        session_id: &str,
+        signal: Option<WakeSignal>,
+    ) -> Result<NotifyReceiver<SharedIncoming>, TransportError> {
+        let (sender, receiver) = notify_channel_with_signal(CHANNEL_CAPACITY, signal);
         let mut sessions = self
             .sessions
             .lock()
@@ -900,8 +1148,15 @@ impl SharedJsonProcess {
     }
 
     pub fn begin_request(self: &Arc<Self>) -> (u64, PendingRequest) {
+        self.begin_request_with_signal(None)
+    }
+
+    pub fn begin_request_with_signal(
+        self: &Arc<Self>,
+        signal: Option<WakeSignal>,
+    ) -> (u64, PendingRequest) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = notify_channel_with_signal(1, signal);
         self.pending
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -929,7 +1184,7 @@ impl SharedJsonProcess {
             if let Some(sender) = sender {
                 match sender.try_send(Ok(message)) {
                     Ok(()) => {}
-                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    Err(NotifyTrySendError::Full(_)) | Err(NotifyTrySendError::Disconnected(_)) => {
                         if let Some(key) = key {
                             self.unregister_session(&key);
                         }

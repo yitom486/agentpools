@@ -1,8 +1,8 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use agentpools::{
     ActivitySink, AgentPool, CancellationToken, LeaseHandle, SessionLease, ShutdownMode,
-    activity_sink, drain_activity,
+    StreamReceiver, StreamSender, activity_sink, drain_activity, stream_channel_with_cancellation,
 };
 use agentpools_runtime::{RuntimeBackend, RuntimePrompt, build_pool};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -130,6 +130,57 @@ impl PySessionLease {
             ask_cancellation: Mutex::new(None),
         }
     }
+
+    fn run_ask(
+        &self,
+        py: Python<'_>,
+        mut prompt: RuntimePrompt,
+        ask_token: CancellationToken,
+    ) -> PyResult<String> {
+        py.detach(move || {
+            let mut guard = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+            let lease = guard
+                .as_mut()
+                .ok_or_else(|| "session lease is finished".to_string())?;
+            let sink = activity_sink();
+            prompt.activity = Some(sink.clone());
+            if let Ok(mut slot) = self.activity.lock() {
+                *slot = Some(sink);
+            }
+            if let Ok(mut slot) = self.ask_cancellation.lock() {
+                *slot = Some(ask_token.clone());
+            }
+            let _clear_token = ClearAskCancellation(&self.ask_cancellation);
+            let response = lease
+                .ask_with_cancellation(prompt, ask_token)
+                .map_err(|error| error.to_string())?;
+            serde_json::to_string(&response).map_err(|error| error.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+}
+
+#[pyclass(name = "NativeEventStream")]
+struct PyEventStream {
+    sender: Mutex<Option<StreamSender>>,
+    receiver: Arc<StreamReceiver>,
+    cancellation: CancellationToken,
+}
+
+#[pymethods]
+impl PyEventStream {
+    fn next_event_json(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.receiver.recv().map(|event| event.to_json_string()))
+    }
+
+    fn close(&self) {
+        self.receiver.close();
+        let _ = self
+            .sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
 }
 
 struct ClearAskCancellation<'a>(&'a Mutex<Option<CancellationToken>>);
@@ -150,28 +201,35 @@ impl PySessionLease {
     }
 
     fn ask(&self, py: Python<'_>, prompt_json: &str) -> PyResult<String> {
+        let prompt = parse_prompt(prompt_json)?;
+        self.run_ask(py, prompt, CancellationToken::default())
+    }
+
+    fn open_stream(&self) -> PyEventStream {
+        let cancellation = CancellationToken::default();
+        let (sender, receiver) = stream_channel_with_cancellation(512, cancellation.clone());
+        PyEventStream {
+            sender: Mutex::new(Some(sender)),
+            receiver: Arc::new(receiver),
+            cancellation,
+        }
+    }
+
+    fn ask_stream(
+        &self,
+        py: Python<'_>,
+        prompt_json: &str,
+        stream: &PyEventStream,
+    ) -> PyResult<String> {
         let mut prompt = parse_prompt(prompt_json)?;
-        py.detach(move || {
-            let mut guard = self.lease.lock().unwrap_or_else(|error| error.into_inner());
-            let lease = guard
-                .as_mut()
-                .ok_or_else(|| "session lease is finished".to_string())?;
-            let sink = activity_sink();
-            prompt.activity = Some(sink.clone());
-            if let Ok(mut slot) = self.activity.lock() {
-                *slot = Some(sink);
-            }
-            let ask_token = CancellationToken::default();
-            if let Ok(mut slot) = self.ask_cancellation.lock() {
-                *slot = Some(ask_token.clone());
-            }
-            let _clear_token = ClearAskCancellation(&self.ask_cancellation);
-            let response = lease
-                .ask_with_cancellation(prompt, ask_token)
-                .map_err(|error| error.to_string())?;
-            serde_json::to_string(&response).map_err(|error| error.to_string())
-        })
-        .map_err(PyRuntimeError::new_err)
+        let sender = stream
+            .sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("event stream was already consumed"))?;
+        prompt.stream = Some(sender);
+        self.run_ask(py, prompt, stream.cancellation.clone())
     }
 
     fn cancel(&self) {
@@ -262,5 +320,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyAgentPool>()?;
     module.add_class::<PyLeaseRequest>()?;
     module.add_class::<PySessionLease>()?;
+    module.add_class::<PyEventStream>()?;
     Ok(())
 }

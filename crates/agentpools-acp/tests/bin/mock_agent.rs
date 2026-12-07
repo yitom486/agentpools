@@ -37,6 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         match message.get("method").and_then(Value::as_str).unwrap_or("") {
             "initialize" => {
+                if scenario == "hang-init" {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                }
                 respond(
                     &mut output,
                     id,

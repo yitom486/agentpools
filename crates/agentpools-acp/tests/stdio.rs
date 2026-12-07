@@ -748,3 +748,81 @@ fn activity_event_json_with_control_chars_parses_cleanly() {
     assert_eq!(parsed["turnId"], "t1");
     assert_eq!(parsed["detail"], "tool \x1b[31mred\x1b[0m\x08\n\"q\"");
 }
+
+#[test]
+fn force_shutdown_and_lease_cancel_abort_hung_acp_initialize_promptly() {
+    let (mut config, path) = test_config("hang-init");
+    config.handshake_timeout = Duration::from_secs(10);
+    let mut pool = pool(config);
+    let handle = pool.request_lease().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if path.exists() && count_method(&log(&path), "initialize") == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = Instant::now();
+    let report = pool.shutdown(ShutdownMode::Force);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Force shutdown waited on hung initialize: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.panicked_workers, 0);
+    assert!(matches!(handle.wait(), Err(AcquireError::Cancelled)));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn standalone_and_shared_acp_emit_stream_events() {
+    use agentpools::{AgentBackend, stream_channel};
+
+    fn verify<B>(backend: B)
+    where
+        B: AgentBackend<
+                Config = AcpConfig,
+                Request = AcpPrompt,
+                Response = agentpools_acp::AcpResponse,
+                Error = AcpError,
+            >,
+    {
+        let (mut config, path) = test_config("rich-activity");
+        config
+            .env
+            .insert("AGENTPOOLS_MOCK_MULTI_SESSION".into(), "1".into());
+        let mut pool = AgentPool::with_agents(vec![(backend, config)], 4).unwrap();
+        let mut lease = pool.acquire().unwrap();
+        let (tx, rx) = stream_channel(64);
+        let prompt = AcpPrompt::text("stream-acp").with_stream(tx);
+        let pending = lease
+            .start_ask_with_cancellation(prompt, CancellationToken::default())
+            .unwrap();
+        let events: Vec<_> = rx.collect();
+        let response = pending.wait().unwrap();
+        assert_eq!(response.text, "mock:stream-acp");
+
+        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds.first().copied(), Some("turn_started"));
+        assert_eq!(kinds.last().copied(), Some("turn_ended"));
+        assert!(kinds.contains(&"thought_delta"), "kinds: {kinds:?}");
+        assert!(kinds.contains(&"tool_call"), "kinds: {kinds:?}");
+        assert!(kinds.contains(&"usage"), "kinds: {kinds:?}");
+        assert!(kinds.contains(&"text_delta"), "kinds: {kinds:?}");
+        let streamed_text: String = events
+            .iter()
+            .filter(|e| e.kind == "text_delta")
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert_eq!(streamed_text, "mock:stream-acp");
+
+        lease.finish().unwrap();
+        pool.shutdown(ShutdownMode::Drain);
+        let _ = fs::remove_file(path);
+    }
+
+    verify(AcpBackend);
+    verify(SharedAcpBackend::new());
+}

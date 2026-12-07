@@ -61,6 +61,50 @@ class SessionLease {
     return JSON.parse(await call)
   }
 
+  stream(prompt) {
+    if (this._finishing) {
+      return (async function* () {
+        throw new Error('session lease is finished')
+      })()
+    }
+    const encoded = encodePrompt(prompt)
+    const self = this
+    let releaseTail
+    const prevTail = this._tail
+    this._tail = new Promise((resolve) => {
+      releaseTail = resolve
+    })
+
+    return (async function* () {
+      await prevTail
+      let nativeStream = null
+      let runPromise = null
+      try {
+        if (self._finishing) {
+          throw new Error('session lease is finished')
+        }
+        nativeStream = self._native.openStream(encoded)
+        runPromise = nativeStream.run()
+        while (true) {
+          const raw = await nativeStream.nextEvent()
+          if (raw == null) break
+          yield JSON.parse(raw)
+        }
+        const responseJson = await runPromise
+        runPromise = null
+        return JSON.parse(responseJson)
+      } finally {
+        if (nativeStream) {
+          nativeStream.cancel()
+        }
+        if (runPromise) {
+          await runPromise.catch(() => {})
+        }
+        releaseTail()
+      }
+    })()
+  }
+
   cancel() {
     this._native.cancel()
   }

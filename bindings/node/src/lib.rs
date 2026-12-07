@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use agentpools::{
     ActivitySink, AgentPool, CancellationToken, LeaseHandle, SessionLease, ShutdownMode,
-    activity_sink, drain_activity,
+    StreamReceiver, activity_sink, drain_activity, stream_channel_with_cancellation,
 };
 use agentpools_runtime::{RuntimeBackend, RuntimePrompt, build_pool};
 use napi::bindgen_prelude::*;
@@ -172,6 +172,37 @@ impl NativeSessionLease {
         }))
     }
 
+    #[napi]
+    pub fn open_stream(&self, prompt_json: String) -> Result<NativeEventStream> {
+        let mut prompt = parse_prompt(&prompt_json)?;
+        let lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| Error::from_reason("session lease is not ready, busy, or finished"))?;
+        let sink = activity_sink();
+        prompt.activity = Some(sink.clone());
+        if let Ok(mut slot) = self.activity.lock() {
+            *slot = Some(sink);
+        }
+        let ask_token = CancellationToken::default();
+        if let Ok(mut slot) = self.ask_cancellation.lock() {
+            *slot = Some(ask_token.clone());
+        }
+        let (tx, rx) = stream_channel_with_cancellation(512, ask_token.clone());
+        prompt.stream = Some(tx);
+        Ok(NativeEventStream {
+            receiver: Arc::new(rx),
+            pending_run: Mutex::new(Some(AskLeaseTask {
+                lease: Some(lease),
+                storage: Arc::clone(&self.lease),
+                prompt: Some(prompt),
+                cancellation: Some(ask_token),
+            })),
+        })
+    }
+
     /// Drain buffered turn-activity markers recorded since the last call.
     /// Returns a JSON array; empty while the turn is quiet. Never blocks.
     #[napi]
@@ -248,6 +279,73 @@ pub struct AskLeaseTask {
     storage: Arc<Mutex<Option<RuntimeLease>>>,
     prompt: Option<RuntimePrompt>,
     cancellation: Option<CancellationToken>,
+}
+
+#[napi]
+pub struct NativeEventStream {
+    receiver: Arc<StreamReceiver>,
+    pending_run: Mutex<Option<AskLeaseTask>>,
+}
+
+impl Drop for NativeEventStream {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Some(mut task) = self
+            .pending_run
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            && let Some(lease) = task.lease.take()
+        {
+            *task
+                .storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(lease);
+        }
+    }
+}
+
+#[napi]
+impl NativeEventStream {
+    #[napi]
+    pub fn run(&self) -> Result<AsyncTask<AskLeaseTask>> {
+        let task = self
+            .pending_run
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| Error::from_reason("event stream has already started"))?;
+        Ok(AsyncTask::new(task))
+    }
+
+    #[napi]
+    pub fn next_event(&self) -> AsyncTask<NextStreamEventTask> {
+        AsyncTask::new(NextStreamEventTask {
+            receiver: Arc::clone(&self.receiver),
+        })
+    }
+
+    #[napi]
+    pub fn cancel(&self) {
+        self.receiver.close();
+    }
+}
+
+pub struct NextStreamEventTask {
+    receiver: Arc<StreamReceiver>,
+}
+
+impl Task for NextStreamEventTask {
+    type Output = Option<String>;
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(self.receiver.recv().map(|event| event.to_json_string()))
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
 }
 
 impl Task for AskLeaseTask {

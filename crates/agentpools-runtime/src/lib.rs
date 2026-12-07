@@ -11,7 +11,10 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agentpools::{ActivitySink, AgentBackend, AgentPool, AgentSession, CancellationToken};
+use agentpools::{
+    ActivitySink, AgentBackend, AgentPool, AgentSession, CancellationToken, StreamEvent,
+    StreamSender, emit_stream, record_activity,
+};
 use agentpools_acp::{
     AcpAgentOptions, AcpBackend, AcpConfig, AcpError, AcpPoolOptions, AcpPrompt, AcpResponse,
     AcpSession, SharedAcpBackend, SharedAcpSession, shared_process_profile_mismatch,
@@ -34,6 +37,9 @@ pub struct RuntimePrompt {
     /// skipped by serde, attached by the language binding per call.
     #[serde(skip)]
     pub activity: Option<ActivitySink>,
+    /// Real-time streaming event sink for this ask. Never serialized.
+    #[serde(skip)]
+    pub stream: Option<StreamSender>,
 }
 
 impl RuntimePrompt {
@@ -41,7 +47,13 @@ impl RuntimePrompt {
         Self {
             content: vec![json!({"type":"text","text":text.into()})],
             activity: None,
+            stream: None,
         }
+    }
+
+    pub fn with_stream(mut self, stream: StreamSender) -> Self {
+        self.stream = Some(stream);
+        self
     }
 }
 
@@ -306,28 +318,54 @@ impl AgentBackend for RuntimeBackend {
     type Session = RuntimeSession;
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
+        self.open_impl(config, None)
+    }
+
+    fn open_with_cancellation(
+        &self,
+        config: &Self::Config,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Session, Self::Error> {
+        self.open_impl(config, Some(cancellation))
+    }
+}
+
+impl RuntimeBackend {
+    fn open_impl(
+        &self,
+        config: &RuntimeConfig,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<RuntimeSession, RuntimeError> {
         match config {
-            RuntimeConfig::Acp(config) => AcpBackend
-                .open(config)
-                .map(RuntimeSession::Acp)
-                .map_err(RuntimeError::Acp),
-            RuntimeConfig::SharedAcp(backend, config) => backend
-                .open(config)
-                .map(RuntimeSession::SharedAcp)
-                .map_err(RuntimeError::Acp),
+            RuntimeConfig::Acp(config) => match cancellation {
+                Some(token) => AcpBackend.open_with_cancellation(config, token),
+                None => AcpBackend.open(config),
+            }
+            .map(RuntimeSession::Acp)
+            .map_err(RuntimeError::Acp),
+            RuntimeConfig::SharedAcp(backend, config) => match cancellation {
+                Some(token) => backend.open_with_cancellation(config, token),
+                None => backend.open(config),
+            }
+            .map(RuntimeSession::SharedAcp)
+            .map_err(RuntimeError::Acp),
             RuntimeConfig::Native(config) => match config.kind {
                 NativeKind::CodexAppServer => {
                     let codex_config = config.to_codex_config();
-                    CodexSession::open(&codex_config)
+                    CodexSession::open_with_cancellation(&codex_config, cancellation)
                         .map(RuntimeSession::Codex)
                         .map_err(RuntimeError::from)
                 }
-                NativeKind::PiRpc => PiSession::open(config).map(RuntimeSession::Pi),
+                NativeKind::PiRpc => {
+                    PiSession::open_with_cancellation(config, cancellation).map(RuntimeSession::Pi)
+                }
             },
-            RuntimeConfig::SharedCodex(backend, config) => backend
-                .open(config)
-                .map(RuntimeSession::SharedCodex)
-                .map_err(RuntimeError::from),
+            RuntimeConfig::SharedCodex(backend, config) => match cancellation {
+                Some(token) => backend.open_with_cancellation(config, token),
+                None => backend.open(config),
+            }
+            .map(RuntimeSession::SharedCodex)
+            .map_err(RuntimeError::from),
         }
     }
 }
@@ -344,6 +382,7 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
                     AcpPrompt {
                         content: request.content,
                         activity: request.activity,
+                        stream: request.stream,
                     },
                     cancellation,
                 )
@@ -354,6 +393,7 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
                     AcpPrompt {
                         content: request.content,
                         activity: request.activity,
+                        stream: request.stream,
                     },
                     cancellation,
                 )
@@ -364,6 +404,7 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
                     CodexPrompt {
                         content: request.content,
                         activity: request.activity,
+                        stream: request.stream,
                     },
                     cancellation,
                 )
@@ -374,6 +415,7 @@ impl AgentSession<RuntimePrompt, RuntimeResponse, RuntimeError> for RuntimeSessi
                     CodexPrompt {
                         content: request.content,
                         activity: request.activity,
+                        stream: request.stream,
                     },
                     cancellation,
                 )
@@ -430,12 +472,18 @@ pub struct PiSession {
 }
 
 impl PiSession {
-    fn open(config: &NativeConfig) -> Result<Self, RuntimeError> {
+    fn open_with_cancellation(
+        config: &NativeConfig,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, RuntimeError> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RuntimeError::Cancelled);
+        }
         let mut process = JsonProcess::spawn(config)?;
         process.send(&json!({"id":"agentpools-state","type":"get_state"}))?;
         let deadline = Instant::now() + config.handshake_timeout;
         loop {
-            let reply = process.receive(deadline, None)?;
+            let reply = process.receive(deadline, cancellation)?;
             if reply["id"] == "agentpools-state" && reply["type"] == "response" {
                 if reply["success"] != true {
                     return Err(RuntimeError::Remote(reply["error"].to_string()));
@@ -452,10 +500,17 @@ impl PiSession {
 
     fn run(
         &mut self,
-        prompt: RuntimePrompt,
+        mut prompt: RuntimePrompt,
         cancellation: &CancellationToken,
     ) -> Result<RuntimeResponse, RuntimeError> {
+        let activity = prompt.activity.take();
+        let stream = prompt.stream.take();
         let text = text_prompt(prompt)?;
+        if cancellation.is_cancelled() {
+            record_activity(&activity, "cancelled", None);
+            emit_stream(&stream, StreamEvent::cancelled(None));
+            return Err(RuntimeError::Cancelled);
+        }
         let id = format!("prompt-{}", self.next_id);
         self.next_id += 1;
         self.process
@@ -464,6 +519,7 @@ impl PiSession {
         let mut accepted = false;
         let mut settled = false;
         let mut answer = String::new();
+        let mut saw_text_delta = false;
         let mut stop_reason = "end".to_owned();
         let mut cancel_sent = false;
         loop {
@@ -474,6 +530,8 @@ impl PiSession {
                     "id": cancel_id,
                     "type": "abort"
                 }));
+                record_activity(&activity, "cancelled", None);
+                emit_stream(&stream, StreamEvent::cancelled(None));
                 cancel_sent = true;
             }
             let event = match self.process.next_event(deadline, cancellation) {
@@ -485,6 +543,8 @@ impl PiSession {
                         "id": cancel_id,
                         "type": "abort"
                     }));
+                    record_activity(&activity, "cancelled", None);
+                    emit_stream(&stream, StreamEvent::cancelled(None));
                     return Err(RuntimeError::Cancelled);
                 }
                 Err(error) => return Err(error),
@@ -499,6 +559,39 @@ impl PiSession {
                         return Err(RuntimeError::NoOutput);
                     }
                     accepted = true;
+                    record_activity(&activity, "turn_started", None);
+                    emit_stream(&stream, StreamEvent::turn_started(None));
+                }
+                Some("message_update") => {
+                    record_activity(&activity, "activity", None);
+                    let evt = &event["assistantMessageEvent"];
+                    match evt.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(delta) = evt.get("delta").and_then(Value::as_str) {
+                                saw_text_delta = true;
+                                emit_stream(&stream, StreamEvent::text_delta(None, delta));
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(delta) = evt.get("delta").and_then(Value::as_str) {
+                                emit_stream(&stream, StreamEvent::thought_delta(None, delta));
+                            }
+                        }
+                        Some(kind @ ("toolcall_start" | "toolcall_end")) => {
+                            let detail = evt
+                                .pointer("/toolCall/name")
+                                .or_else(|| evt.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(kind);
+                            let event_kind = if kind == "toolcall_start" {
+                                "tool_call"
+                            } else {
+                                "tool_call_update"
+                            };
+                            emit_stream(&stream, StreamEvent::tool_call(None, event_kind, detail));
+                        }
+                        _ => {}
+                    }
                 }
                 Some("message_end")
                     if event.pointer("/message/role").and_then(Value::as_str)
@@ -512,6 +605,9 @@ impl PiSession {
                             .filter_map(|block| block["text"].as_str())
                             .collect::<Vec<_>>()
                             .join("\n");
+                    }
+                    if !saw_text_delta && !answer.is_empty() {
+                        emit_stream(&stream, StreamEvent::text_delta(None, answer.as_str()));
                     }
                     if let Some(reason) = message["stopReason"].as_str() {
                         stop_reason = reason.to_owned();
@@ -534,6 +630,11 @@ impl PiSession {
                 if answer.is_empty() {
                     return Err(RuntimeError::NoOutput);
                 }
+                record_activity(&activity, "turn_ended", None);
+                emit_stream(
+                    &stream,
+                    StreamEvent::turn_ended(None, Some(stop_reason.clone())),
+                );
                 return Ok(RuntimeResponse {
                     text: answer,
                     stop_reason,

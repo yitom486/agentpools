@@ -1,13 +1,13 @@
-use crate::lease::{LeaseCommand, LeaseReady};
+use crate::cancellation::child_linked;
+use crate::lease::{LeaseCommand, LeaseReady, SlotSender, command_queue, oneshot_slot};
 use crate::{
     AcquireError, AgentBackend, AgentSession, BuildError, CancellationToken, LeaseHandle,
     SessionLease, TaskError,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 /// Limits both live sessions and requests waiting to be assigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub struct PoolStatus {
 struct LeaseRequest<B: AgentBackend> {
     target: Option<usize>,
     cancellation: CancellationToken,
-    result: mpsc::Sender<Result<LeaseReady<B>, AcquireError<B::Error>>>,
+    result: SlotSender<Result<LeaseReady<B>, AcquireError<B::Error>>>,
 }
 
 struct Queue<B: AgentBackend> {
@@ -64,7 +64,7 @@ struct Shared<B: AgentBackend> {
     queue: Mutex<Queue<B>>,
     ready: Condvar,
     active: AtomicUsize,
-    force_shutdown: AtomicBool,
+    force_token: CancellationToken,
     active_ask_tokens: Mutex<Vec<Option<CancellationToken>>>,
     max_queued: usize,
     agent_count: usize,
@@ -128,7 +128,7 @@ impl<B: AgentBackend> AgentPool<B> {
             }),
             ready: Condvar::new(),
             active: AtomicUsize::new(0),
-            force_shutdown: AtomicBool::new(false),
+            force_token: CancellationToken::default(),
             active_ask_tokens: Mutex::new(vec![None; agent_count]),
             max_queued,
             agent_count,
@@ -197,7 +197,7 @@ impl<B: AgentBackend> AgentPool<B> {
             return Err(AcquireError::QueueFull);
         }
         let cancellation = CancellationToken::default();
-        let (sender, result) = mpsc::channel();
+        let (sender, result) = oneshot_slot();
         queue.jobs.push_back(LeaseRequest {
             target,
             cancellation: cancellation.clone(),
@@ -224,7 +224,7 @@ impl<B: AgentBackend> AgentPool<B> {
     /// With `Force`, running tasks are cancelled and unreturned leases are detached promptly.
     pub fn shutdown(&mut self, mode: ShutdownMode) -> ShutdownReport<B::Error> {
         if mode == ShutdownMode::Force {
-            self.shared.force_shutdown.store(true, Ordering::Release);
+            self.shared.force_token.cancel();
             let tokens = self
                 .shared
                 .active_ask_tokens
@@ -240,7 +240,7 @@ impl<B: AgentBackend> AgentPool<B> {
             if matches!(mode, ShutdownMode::CancelPending | ShutdownMode::Force) {
                 for request in queue.jobs.drain(..) {
                     request.cancellation.cancel();
-                    let _ = request.result.send(Err(AcquireError::Cancelled));
+                    request.result.send(Err(AcquireError::Cancelled));
                 }
             }
             self.shared.ready.notify_all();
@@ -294,7 +294,7 @@ fn worker<B: AgentBackend>(
         let release_ack = run_lease(&shared, &agent, &mut session, index, work);
         shared.active.fetch_sub(1, Ordering::AcqRel);
         if let Some(ack) = release_ack {
-            let _ = ack.send(());
+            ack.send(());
         }
     }
     session.and_then(|mut session| session.close().err())
@@ -306,57 +306,69 @@ fn run_lease<B: AgentBackend>(
     session: &mut Option<B::Session>,
     index: usize,
     request: LeaseRequest<B>,
-) -> Option<mpsc::Sender<()>> {
-    if shared.force_shutdown.load(Ordering::Acquire) || request.cancellation.is_cancelled() {
-        let _ = request.result.send(Err(AcquireError::Cancelled));
+) -> Option<SlotSender<()>> {
+    if shared.force_token.is_cancelled() || request.cancellation.is_cancelled() {
+        request.result.send(Err(AcquireError::Cancelled));
         return None;
     }
     if session.is_none() {
-        match agent.backend.open(&agent.session_config) {
+        let (open_cancel, _regs) = child_linked(&[&shared.force_token, &request.cancellation]);
+        match agent
+            .backend
+            .open_with_cancellation(&agent.session_config, &open_cancel)
+        {
             Ok(opened) => *session = Some(opened),
             Err(error) => {
-                let _ = request.result.send(Err(AcquireError::Open(error)));
+                if shared.force_token.is_cancelled() || request.cancellation.is_cancelled() {
+                    request.result.send(Err(AcquireError::Cancelled));
+                } else {
+                    request.result.send(Err(AcquireError::Open(error)));
+                }
                 return None;
             }
         }
     }
-    if shared.force_shutdown.load(Ordering::Acquire) || request.cancellation.is_cancelled() {
-        let _ = request.result.send(Err(AcquireError::Cancelled));
+    if shared.force_token.is_cancelled() || request.cancellation.is_cancelled() {
+        request.result.send(Err(AcquireError::Cancelled));
         return None;
     }
-    let (commands, receiver) = mpsc::channel();
-    if request
-        .result
-        .send(Ok(LeaseReady {
-            agent_index: index,
-            commands,
-        }))
-        .is_err()
-    {
-        return None;
-    }
-    loop {
-        if shared.force_shutdown.load(Ordering::Acquire) {
-            return None;
-        }
-        match receiver.recv_timeout(Duration::from_millis(25)) {
-            Ok(LeaseCommand::Ask {
+    let (commands, receiver) = command_queue();
+    request.result.send(Ok(LeaseReady {
+        agent_index: index,
+        commands,
+    }));
+    while let Some(command) = receiver.recv_or_cancel(&shared.force_token) {
+        match command {
+            LeaseCommand::Ask {
                 request,
                 cancellation,
                 result,
-            }) => {
-                if shared.force_shutdown.load(Ordering::Acquire) || cancellation.is_cancelled() {
-                    let _ = result.send(Err(TaskError::Cancelled));
-                    if shared.force_shutdown.load(Ordering::Acquire) {
+            } => {
+                if shared.force_token.is_cancelled() || cancellation.is_cancelled() {
+                    result.send(Err(TaskError::Cancelled));
+                    if shared.force_token.is_cancelled() {
+                        receiver.close();
                         return None;
                     }
                     continue;
                 }
                 if session.is_none() {
-                    match agent.backend.open(&agent.session_config) {
+                    let (open_cancel, _regs) = child_linked(&[&shared.force_token, &cancellation]);
+                    match agent
+                        .backend
+                        .open_with_cancellation(&agent.session_config, &open_cancel)
+                    {
                         Ok(opened) => *session = Some(opened),
                         Err(error) => {
-                            let _ = result.send(Err(TaskError::Open(error)));
+                            if shared.force_token.is_cancelled() || cancellation.is_cancelled() {
+                                result.send(Err(TaskError::Cancelled));
+                            } else {
+                                result.send(Err(TaskError::Open(error)));
+                            }
+                            if shared.force_token.is_cancelled() {
+                                receiver.close();
+                                return None;
+                            }
                             continue;
                         }
                     }
@@ -368,7 +380,7 @@ fn run_lease<B: AgentBackend>(
                         .unwrap_or_else(|e| e.into_inner());
                     tokens[index] = Some(cancellation.clone());
                 }
-                if shared.force_shutdown.load(Ordering::Acquire) {
+                if shared.force_token.is_cancelled() {
                     cancellation.cancel();
                 }
                 let run_result = session
@@ -399,20 +411,20 @@ fn run_lease<B: AgentBackend>(
                         Err(TaskError::Run { source, close })
                     }
                 };
-                let _ = result.send(outcome);
+                result.send(outcome);
             }
-            Ok(LeaseCommand::Reset { completed }) => {
+            LeaseCommand::Reset { completed } => {
                 let close_err = session.take().and_then(|mut s| s.close().err());
-                let _ = completed.send(close_err);
+                completed.send(close_err);
             }
-            Ok(LeaseCommand::Release { reset, completed }) => {
+            LeaseCommand::Release { reset, completed } => {
+                receiver.close();
                 if reset && let Some(mut s) = session.take() {
                     let _ = s.close();
                 }
                 return completed;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
+    None
 }

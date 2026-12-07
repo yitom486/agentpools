@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentpools::{
-    ActivitySink, AgentBackend, AgentSession, CancellationToken, record_activity,
-    record_activity_detail,
+    ActivitySink, AgentBackend, AgentSession, CancellationToken, StreamEvent, StreamSender,
+    emit_stream, record_activity, record_activity_detail,
 };
 use serde_json::{Map, Value, json};
 use transport::Transport;
@@ -196,6 +196,9 @@ pub struct AcpPrompt {
     /// Never serialized: set by callers/runtimes in-process.
     #[serde(skip)]
     pub activity: Option<ActivitySink>,
+    /// Real-time streaming event sink for this ask. Never serialized.
+    #[serde(skip)]
+    pub stream: Option<StreamSender>,
 }
 
 impl AcpPrompt {
@@ -203,6 +206,7 @@ impl AcpPrompt {
         Self {
             content: vec![json!({ "type": "text", "text": text.into() })],
             activity: None,
+            stream: None,
         }
     }
 
@@ -210,11 +214,17 @@ impl AcpPrompt {
         Self {
             content,
             activity: None,
+            stream: None,
         }
     }
 
     pub fn with_activity(mut self, activity: ActivitySink) -> Self {
         self.activity = Some(activity);
+        self
+    }
+
+    pub fn with_stream(mut self, stream: StreamSender) -> Self {
+        self.stream = Some(stream);
         self
     }
 
@@ -228,6 +238,7 @@ impl AcpPrompt {
         Self {
             content,
             activity: self.activity.clone(),
+            stream: self.stream.clone(),
         }
     }
 }
@@ -252,7 +263,15 @@ impl AgentBackend for AcpBackend {
     type Session = AcpSession;
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
-        AcpSession::open(config)
+        AcpSession::open_with_cancellation(config, None)
+    }
+
+    fn open_with_cancellation(
+        &self,
+        config: &Self::Config,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Session, Self::Error> {
+        AcpSession::open_with_cancellation(config, Some(cancellation))
     }
 }
 
@@ -272,7 +291,10 @@ pub struct AcpSession {
 }
 
 impl AcpSession {
-    fn open(config: &AcpConfig) -> Result<Self, AcpError> {
+    fn open_with_cancellation(
+        config: &AcpConfig,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, AcpError> {
         if !config.cwd.is_absolute() {
             return Err(AcpError::InvalidConfig("cwd must be absolute"));
         }
@@ -290,6 +312,9 @@ impl AcpSession {
                 "client_capabilities must be an object",
             ));
         }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AcpError::Cancelled);
+        }
         let transport = Transport::spawn(config)?;
         let mut session = Self {
             transport,
@@ -304,7 +329,7 @@ impl AcpSession {
             selected_effort: None,
             closed: false,
         };
-        let initialized = session.call(
+        let initialized = session.call_with_cancellation(
             "initialize",
             json!({
                 "protocolVersion": 1,
@@ -315,6 +340,7 @@ impl AcpSession {
                 "clientCapabilities": config.client_capabilities
             }),
             config.handshake_timeout,
+            cancellation,
         )?;
         let version = initialized.get("protocolVersion").and_then(Value::as_u64);
         if version != Some(1) {
@@ -327,10 +353,11 @@ impl AcpSession {
             .or_else(|| initialized.pointer("/agentCapabilities/session/close"))
             .is_some_and(|value| !value.is_null() && value != false);
         if let Some(method) = &config.auth_method {
-            session.call(
+            session.call_with_cancellation(
                 "authenticate",
                 json!({ "methodId": method }),
                 config.handshake_timeout,
+                cancellation,
             )?;
         }
         let mut session_new_params = json!({
@@ -340,7 +367,12 @@ impl AcpSession {
         if config.ephemeral {
             session_new_params["ephemeral"] = json!(true);
         }
-        let created = session.call("session/new", session_new_params, config.handshake_timeout)?;
+        let created = session.call_with_cancellation(
+            "session/new",
+            session_new_params,
+            config.handshake_timeout,
+            cancellation,
+        )?;
         session.session_id = created
             .get("sessionId")
             .and_then(Value::as_str)
@@ -351,7 +383,7 @@ impl AcpSession {
         let handshake_timeout = config.handshake_timeout;
         let (selected_model, selected_effort) =
             negotiate_session_options(config, &created, &mut |config_id, value| {
-                session.call(
+                session.call_with_cancellation(
                     "session/set_config_option",
                     json!({
                         "sessionId": session_id,
@@ -359,6 +391,7 @@ impl AcpSession {
                         "value": value
                     }),
                     handshake_timeout,
+                    cancellation,
                 )
             })?;
         session.selected_model = selected_model;
@@ -401,12 +434,20 @@ impl AcpSession {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, AcpError> {
+        self.call_with_cancellation(method, params, timeout, None)
+    }
+
+    fn call_with_cancellation(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Value, AcpError> {
         let id = self.send_request(method, params)?;
         let deadline = Instant::now() + timeout;
         loop {
-            let Some(message) = self.receive_until(deadline, method)? else {
-                continue;
-            };
+            let message = self.receive_until(deadline, method, cancellation)?;
             if response_id(&message) == Some(id) {
                 return response_result(&message);
             }
@@ -418,12 +459,16 @@ impl AcpSession {
         &mut self,
         deadline: Instant,
         stage: &'static str,
-    ) -> Result<Option<Value>, AcpError> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(AcpError::Timeout(stage))?;
-        self.transport
-            .receive(remaining.min(Duration::from_millis(50)))
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Value, AcpError> {
+        if deadline.checked_duration_since(Instant::now()).is_none() {
+            return Err(AcpError::Timeout(stage));
+        }
+        match self.transport.receive_until(deadline, cancellation) {
+            Ok(message) => Ok(message),
+            Err(AcpError::Timeout(_)) => Err(AcpError::Timeout(stage)),
+            Err(error) => Err(error),
+        }
     }
 
     fn handle_side_message(&mut self, message: &Value) -> Result<(), AcpError> {
@@ -478,9 +523,14 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for AcpSession {
                 "cancelled",
                 Some(self.session_id.clone()),
             );
+            emit_stream(
+                &request.stream,
+                StreamEvent::cancelled(Some(self.session_id.clone())),
+            );
             return Err(AcpError::Cancelled);
         }
-        let mut observer = TurnObserver::new(self.session_id.clone(), request.activity);
+        let mut observer =
+            TurnObserver::new(self.session_id.clone(), request.activity, request.stream);
         let id = self.send_request(
             "session/prompt",
             json!({ "sessionId": self.session_id, "prompt": request.content }),
@@ -493,15 +543,16 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for AcpSession {
                 cancel_deadline = Some(Instant::now() + self.close_timeout);
             }
             let deadline = cancel_deadline.unwrap_or(prompt_deadline);
-            let message = match self.receive_until(deadline, "prompt") {
+            let active_cancel = cancel_deadline.is_none().then_some(cancellation);
+            let message = match self.receive_until(deadline, "prompt", active_cancel) {
                 Ok(message) => message,
+                Err(AcpError::Cancelled) if cancel_deadline.is_none() => continue,
                 Err(AcpError::Timeout(_)) if cancel_deadline.is_some() => {
                     observer.record_cancelled();
                     return Err(AcpError::Cancelled);
                 }
                 Err(error) => return Err(error),
             };
-            let Some(message) = message else { continue };
             if response_id(&message) == Some(id) {
                 if cancel_deadline.is_some() || cancellation.is_cancelled() {
                     observer.record_cancelled();
@@ -666,22 +717,35 @@ pub(crate) struct TurnObserver {
     session_id: String,
     text: String,
     usage: Option<Value>,
+    emitted_usage: bool,
     activity: Option<ActivitySink>,
+    stream: Option<StreamSender>,
 }
 
 impl TurnObserver {
-    pub(crate) fn new(session_id: String, activity: Option<ActivitySink>) -> Self {
+    pub(crate) fn new(
+        session_id: String,
+        activity: Option<ActivitySink>,
+        stream: Option<StreamSender>,
+    ) -> Self {
         record_activity(&activity, "turn_started", Some(session_id.clone()));
+        emit_stream(&stream, StreamEvent::turn_started(Some(session_id.clone())));
         Self {
             session_id,
             text: String::new(),
             usage: None,
+            emitted_usage: false,
             activity,
+            stream,
         }
     }
 
     pub(crate) fn record_cancelled(&self) {
         record_activity(&self.activity, "cancelled", Some(self.session_id.clone()));
+        emit_stream(
+            &self.stream,
+            StreamEvent::cancelled(Some(self.session_id.clone())),
+        );
     }
 
     pub(crate) fn observe_message(&mut self, message: &Value) {
@@ -697,6 +761,11 @@ impl TurnObserver {
         match kind {
             Some("usage_update") => {
                 if let Some(usage) = extract_update_usage(update) {
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::usage_json(Some(self.session_id.clone()), usage.to_string()),
+                    );
+                    self.emitted_usage = true;
                     self.usage = Some(usage);
                 }
                 record_activity_detail(
@@ -707,6 +776,12 @@ impl TurnObserver {
                 );
             }
             Some("agent_message_chunk" | "agent_message") => {
+                if let Some(fragment) = extract_update_text(update) {
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::text_delta(Some(self.session_id.clone()), fragment),
+                    );
+                }
                 record_activity_detail(
                     &self.activity,
                     "activity",
@@ -715,6 +790,12 @@ impl TurnObserver {
                 );
             }
             Some("agent_thought_chunk") => {
+                if let Some(thought) = extract_update_text(update) {
+                    emit_stream(
+                        &self.stream,
+                        StreamEvent::thought_delta(Some(self.session_id.clone()), thought),
+                    );
+                }
                 record_activity_detail(
                     &self.activity,
                     "activity",
@@ -723,12 +804,25 @@ impl TurnObserver {
                 );
             }
             Some(kind @ ("tool_call" | "tool_call_update")) => {
+                let event_kind: &'static str = if kind == "tool_call" {
+                    "tool_call"
+                } else {
+                    "tool_call_update"
+                };
                 let detail = update
                     .get("title")
                     .and_then(Value::as_str)
                     .filter(|title| !title.is_empty())
                     .map(|title| format!("{kind}: {title}"))
                     .unwrap_or_else(|| kind.to_string());
+                emit_stream(
+                    &self.stream,
+                    StreamEvent::tool_call(
+                        Some(self.session_id.clone()),
+                        event_kind,
+                        detail.clone(),
+                    ),
+                );
                 record_activity_detail(
                     &self.activity,
                     "activity",
@@ -737,6 +831,10 @@ impl TurnObserver {
                 );
             }
             Some(other) => {
+                emit_stream(
+                    &self.stream,
+                    StreamEvent::activity(Some(self.session_id.clone()), other),
+                );
                 record_activity_detail(
                     &self.activity,
                     "activity",
@@ -745,31 +843,59 @@ impl TurnObserver {
                 );
             }
             None => {
+                emit_stream(
+                    &self.stream,
+                    StreamEvent::activity(Some(self.session_id.clone()), ""),
+                );
                 record_activity(&self.activity, "activity", Some(self.session_id.clone()));
             }
         }
     }
 
     pub(crate) fn into_response(self, result: &Value) -> Result<AcpResponse, AcpError> {
-        record_activity(&self.activity, "turn_ended", Some(self.session_id));
+        record_activity(&self.activity, "turn_ended", Some(self.session_id.clone()));
         if self.text.is_empty() {
             return Err(AcpError::NoOutput);
         }
-        let usage = result
+        let stop_reason = result
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let result_usage = result
             .get("usage")
             .filter(|value| !value.is_null())
-            .cloned()
-            .or(self.usage);
+            .cloned();
+        if let Some(usage) = &result_usage
+            && !self.emitted_usage
+        {
+            emit_stream(
+                &self.stream,
+                StreamEvent::usage_json(Some(self.session_id.clone()), usage.to_string()),
+            );
+        }
+        let usage = result_usage.or(self.usage);
+        emit_stream(
+            &self.stream,
+            StreamEvent::turn_ended(Some(self.session_id), Some(stop_reason.clone())),
+        );
         Ok(AcpResponse {
             text: self.text,
-            stop_reason: result
-                .get("stopReason")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
+            stop_reason,
             usage,
         })
     }
+}
+
+fn extract_update_text(update: &Value) -> Option<&str> {
+    update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            update
+                .pointer("/message/content/text")
+                .and_then(Value::as_str)
+        })
 }
 
 fn extract_update_usage(update: &Value) -> Option<Value> {

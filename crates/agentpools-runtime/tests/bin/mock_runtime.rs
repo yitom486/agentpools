@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
 fn emit(value: Value) {
+    static OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = OUTPUT_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{value}").unwrap();
     stdout.flush().unwrap();
@@ -13,6 +17,7 @@ fn main() {
     let mut count = 0;
     let mut thread_count = 0;
     let mut acp_session_count = 0;
+    let mut pending_waits: HashMap<String, Arc<(Mutex<bool>, Condvar)>> = HashMap::new();
     let acp_log = std::env::var("AGENTPOOLS_MOCK_LOG").ok();
     for line in io::stdin().lock().lines() {
         let raw_line = line.unwrap();
@@ -40,34 +45,72 @@ fn main() {
                     let text = message
                         .pointer("/params/input/0/text")
                         .and_then(Value::as_str)
-                        .unwrap();
-                    // Cancel test hook: "wait:*" turns complete only after a
-                    // delay, giving the client time to cancel mid-turn.
-                    // The client must return Cancelled promptly via
-                    // turn/interrupt instead of waiting out the delay.
-                    if let Some(rest) = text.strip_prefix("wait:") {
-                        std::thread::sleep(std::time::Duration::from_millis(3000));
-                        let _ = rest;
-                    }
+                        .unwrap()
+                        .to_string();
                     let thread_id = message
                         .pointer("/params/threadId")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .to_string();
                     let answer = if thread_id.starts_with("thread-mcp-") {
                         let suffix = thread_id.strip_prefix("thread-").unwrap();
                         format!("codex:{text}:{count}:{suffix}")
                     } else {
                         format!("codex:{text}:{count}")
                     };
+                    emit(json!({"id":message["id"],"result":{"turn":{"id":turn_id}}}));
+                    if text.starts_with("wait:") {
+                        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                        pending_waits.insert(turn_id.clone(), Arc::clone(&gate));
+                        std::thread::spawn(move || {
+                            let (lock, cv) = &*gate;
+                            let cancelled = lock.lock().unwrap();
+                            let (cancelled, _) = cv
+                                .wait_timeout_while(
+                                    cancelled,
+                                    std::time::Duration::from_millis(3000),
+                                    |done| !*done,
+                                )
+                                .unwrap();
+                            if *cancelled {
+                                return;
+                            }
+                            emit(
+                                json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"agentMessage","phase":"final_answer","text":answer}}}),
+                            );
+                            emit(
+                                json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":turn_id,"status":"completed"}}}),
+                            );
+                        });
+                        continue;
+                    }
+                    let mid = answer.len() / 2;
+                    let (part1, part2) = answer.split_at(mid);
+                    if !part1.is_empty() {
+                        emit(
+                            json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":turn_id,"delta":part1}}),
+                        );
+                    }
+                    if !part2.is_empty() {
+                        emit(
+                            json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":turn_id,"delta":part2}}),
+                        );
+                    }
                     emit(
                         json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"agentMessage","phase":"final_answer","text":answer}}}),
                     );
-                    emit(json!({"id":message["id"],"result":{"turn":{"id":turn_id}}}));
                     emit(
                         json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":turn_id,"status":"completed"}}}),
                     );
                 }
                 Some("turn/interrupt") => {
+                    if let Some(turn_id) = message.pointer("/params/turnId").and_then(Value::as_str)
+                        && let Some(gate) = pending_waits.remove(turn_id)
+                    {
+                        let (lock, cv) = &*gate;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
                     emit(json!({"id":message["id"],"result":{}}));
                 }
                 Some("thread/delete") => {
@@ -171,11 +214,24 @@ fn main() {
         } else if message["type"] == "prompt" {
             count += 1;
             let text = message["message"].as_str().unwrap();
+            let answer = format!("pi:{text}:{count}");
+            let mid = answer.len() / 2;
+            let (part1, part2) = answer.split_at(mid);
             emit(
                 json!({"id":message["id"],"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}),
             );
+            if !part1.is_empty() {
+                emit(
+                    json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":part1}}),
+                );
+            }
+            if !part2.is_empty() {
+                emit(
+                    json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":part2}}),
+                );
+            }
             emit(
-                json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("pi:{text}:{count}")}],"stopReason":"end"}}),
+                json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":answer}],"stopReason":"end"}}),
             );
             emit(json!({"type":"agent_settled"}));
         } else if message["type"] == "abort" {

@@ -317,3 +317,97 @@ fn lease_reset_and_finish_and_reset_reopen_session() {
     next.finish().unwrap();
     pool.shutdown(ShutdownMode::Drain);
 }
+
+#[test]
+fn force_shutdown_interrupts_hung_open_with_cancellation() {
+    struct HungOpenBackend(mpsc::Sender<()>);
+
+    impl AgentBackend for HungOpenBackend {
+        type Config = ();
+        type Request = ();
+        type Response = ();
+        type Error = &'static str;
+        type Session = HungSession;
+
+        fn open(&self, _: &Self::Config) -> Result<Self::Session, Self::Error> {
+            unreachable!("pool must call open_with_cancellation")
+        }
+
+        fn open_with_cancellation(
+            &self,
+            _: &Self::Config,
+            cancellation: &CancellationToken,
+        ) -> Result<Self::Session, Self::Error> {
+            let _ = self.0.send(());
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_wake = Arc::clone(&gate);
+            let _reg = cancellation.register(move || {
+                let (lock, cv) = &*gate_wake;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            });
+            let (lock, cv) = &*gate;
+            let mut done = lock.lock().unwrap();
+            while !*done && !cancellation.is_cancelled() {
+                done = cv.wait(done).unwrap();
+            }
+            Err("open cancelled")
+        }
+    }
+
+    struct HungSession;
+    impl AgentSession<(), (), &'static str> for HungSession {
+        fn run(&mut self, _: (), _: &CancellationToken) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let mut pool = AgentPool::new(
+        HungOpenBackend(entered_tx),
+        (),
+        PoolConfig {
+            workers: 1,
+            max_queued: 2,
+        },
+    )
+    .unwrap();
+    let handle = pool.request_lease().unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let started = std::time::Instant::now();
+    let report = pool.shutdown(ShutdownMode::Force);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Force shutdown stalled on open_with_cancellation: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.panicked_workers, 0);
+    assert!(matches!(handle.wait(), Err(AcquireError::Cancelled)));
+}
+
+#[test]
+fn lease_handle_cancel_wakes_immediately() {
+    let state = Arc::new(State::default());
+    let mut pool = pool(&state, 1, 2);
+    let busy = pool.acquire().unwrap();
+    let queued = pool.request_lease().unwrap();
+    let token = queued.cancellation_token();
+
+    let waiter = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let res = queued.wait();
+        (res, started.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    token.cancel();
+    let (res, elapsed) = waiter.join().unwrap();
+    assert!(matches!(res, Err(AcquireError::Cancelled)));
+    assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+
+    busy.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+}

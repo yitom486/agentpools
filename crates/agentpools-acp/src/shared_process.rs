@@ -3,12 +3,17 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agentpools::{AgentBackend, AgentSession, CancellationToken, record_activity};
-use agentpools_transport::{ProcessConfig, SharedIncoming, SharedJsonProcess, TransportError};
+use agentpools::{
+    AgentBackend, AgentSession, CancellationToken, StreamEvent, WakeSignal, emit_stream,
+    record_activity,
+};
+use agentpools_transport::{
+    NotifyReceiver, NotifyTryRecvError, ProcessConfig, SharedIncoming, SharedJsonProcess,
+    TransportError,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -40,7 +45,15 @@ impl AgentBackend for SharedAcpBackend {
     type Session = SharedAcpSession;
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
-        self.manager.open(config)
+        self.manager.open(config, None)
+    }
+
+    fn open_with_cancellation(
+        &self,
+        config: &Self::Config,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Session, Self::Error> {
+        self.manager.open(config, Some(cancellation))
     }
 }
 
@@ -88,8 +101,15 @@ pub fn shared_process_profile_mismatch(configs: &[AcpConfig]) -> Option<usize> {
 }
 
 impl SharedManager {
-    fn open(&self, config: &AcpConfig) -> Result<SharedAcpSession, AcpError> {
+    fn open(
+        &self,
+        config: &AcpConfig,
+        open_cancellation: Option<&CancellationToken>,
+    ) -> Result<SharedAcpSession, AcpError> {
         validate_config(config)?;
+        if open_cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AcpError::Cancelled);
+        }
         let signature = ProcessSignature::from_config(config);
         let (process, supports_close) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -123,6 +143,8 @@ impl SharedManager {
                     None,
                     None,
                     None,
+                    open_cancellation,
+                    None,
                     &mut |_| {},
                 )?;
                 let version = initialized.get("protocolVersion").and_then(Value::as_u64);
@@ -143,6 +165,8 @@ impl SharedManager {
                         "authenticate",
                         None,
                         None,
+                        None,
+                        open_cancellation,
                         None,
                         &mut |_| {},
                     )?;
@@ -170,6 +194,8 @@ impl SharedManager {
             None,
             None,
             None,
+            open_cancellation,
+            None,
             &mut |_| {},
         )?;
         let session_id = created
@@ -178,11 +204,13 @@ impl SharedManager {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AcpError::Protocol("session/new omitted sessionId".into()))?
             .to_string();
-        let events = process.register_session(&session_id)?;
+        let signal = WakeSignal::default();
+        let events = process.register_session(&session_id, Some(signal.clone()))?;
         let mut session = SharedAcpSession {
             process,
             session_id,
             events,
+            signal,
             supports_close,
             ephemeral: config.ephemeral,
             handler: crate::permission_handler(config),
@@ -206,6 +234,7 @@ impl SharedManager {
                 handshake_timeout,
                 "set config option",
                 None,
+                open_cancellation,
                 &mut |_| {},
             )
         });
@@ -227,7 +256,8 @@ impl SharedManager {
 pub struct SharedAcpSession {
     process: SharedProcess,
     session_id: String,
-    events: Receiver<SharedIncoming>,
+    events: NotifyReceiver<SharedIncoming>,
+    signal: WakeSignal,
     supports_close: bool,
     ephemeral: bool,
     handler: Option<Arc<dyn HostRequestHandler>>,
@@ -256,6 +286,7 @@ impl SharedAcpSession {
         self.selected_effort.as_deref()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
         method: &'static str,
@@ -263,6 +294,7 @@ impl SharedAcpSession {
         timeout: Duration,
         stage: &'static str,
         cancellation: Option<&CancellationToken>,
+        open_cancellation: Option<&CancellationToken>,
         on_message: &mut dyn FnMut(&Value),
     ) -> Result<Value, AcpError> {
         self.process.call(
@@ -271,7 +303,9 @@ impl SharedAcpSession {
             timeout,
             stage,
             Some(&self.events),
+            Some(&self.signal),
             self.handler.as_deref(),
+            open_cancellation,
             cancellation.map(|token| (token, self.session_id.as_str(), self.close_timeout)),
             on_message,
         )
@@ -293,15 +327,21 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for SharedAcpSession {
                 "cancelled",
                 Some(self.session_id.clone()),
             );
+            emit_stream(
+                &request.stream,
+                StreamEvent::cancelled(Some(self.session_id.clone())),
+            );
             return Err(AcpError::Cancelled);
         }
-        let mut observer = TurnObserver::new(self.session_id.clone(), request.activity);
+        let mut observer =
+            TurnObserver::new(self.session_id.clone(), request.activity, request.stream);
         let result = self.call(
             "session/prompt",
             json!({ "sessionId": self.session_id, "prompt": request.content }),
             self.prompt_timeout,
             "prompt",
             Some(cancellation),
+            None,
             &mut |message| observer.observe_message(message),
         );
         match result {
@@ -330,6 +370,7 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for SharedAcpSession {
                 self.close_timeout,
                 "session/delete",
                 None,
+                None,
                 &mut |_| {},
             );
             Ok(())
@@ -342,6 +383,7 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for SharedAcpSession {
                 json!({ "sessionId": self.session_id }),
                 self.close_timeout,
                 "session/close",
+                None,
                 None,
                 &mut |_| {},
             )
@@ -417,9 +459,13 @@ impl SharedProcess {
         self.0.is_alive()
     }
 
-    fn register_session(&self, session_id: &str) -> Result<Receiver<SharedIncoming>, AcpError> {
+    fn register_session(
+        &self,
+        session_id: &str,
+        signal: Option<WakeSignal>,
+    ) -> Result<NotifyReceiver<SharedIncoming>, AcpError> {
         self.0
-            .register_session(session_id)
+            .register_session_with_signal(session_id, signal)
             .map_err(map_transport_error)
     }
 
@@ -438,12 +484,31 @@ impl SharedProcess {
         params: Value,
         timeout: Duration,
         stage: &'static str,
-        events: Option<&Receiver<SharedIncoming>>,
+        events: Option<&NotifyReceiver<SharedIncoming>>,
+        session_signal: Option<&WakeSignal>,
         handler: Option<&dyn HostRequestHandler>,
+        open_cancellation: Option<&CancellationToken>,
         cancel_context: Option<(&CancellationToken, &str, Duration)>,
         on_message: &mut dyn FnMut(&Value),
     ) -> Result<Value, AcpError> {
-        let (id, pending) = self.0.begin_request();
+        let local_signal;
+        let signal = match session_signal {
+            Some(signal) => signal,
+            None => {
+                local_signal = WakeSignal::default();
+                &local_signal
+            }
+        };
+        let _open_reg = open_cancellation.map(|token| {
+            let sig = signal.clone();
+            token.register(move || sig.notify())
+        });
+        let _cancel_reg = cancel_context.map(|(token, _, _)| {
+            let sig = signal.clone();
+            token.register(move || sig.notify())
+        });
+
+        let (id, pending) = self.0.begin_request_with_signal(Some(signal.clone()));
         self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -454,6 +519,10 @@ impl SharedProcess {
         let prompt_deadline = Instant::now() + timeout;
         let mut cancel_deadline = None;
         loop {
+            let seen = signal.generation();
+            if open_cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AcpError::Cancelled);
+            }
             if let Some((cancellation, session_id, cancel_timeout)) = cancel_context
                 && cancellation.is_cancelled()
                 && cancel_deadline.is_none()
@@ -466,13 +535,9 @@ impl SharedProcess {
                 cancel_deadline = Some(Instant::now() + cancel_timeout);
             }
 
-            let deadline = cancel_deadline.unwrap_or(prompt_deadline);
-            let remaining = match deadline.checked_duration_since(Instant::now()) {
-                Some(remaining) => remaining,
-                None if cancel_deadline.is_some() => return Err(AcpError::Cancelled),
-                None => return Err(AcpError::Timeout(stage)),
-            };
-            match pending.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            drain_session_events(self, events, handler, on_message)?;
+
+            match pending.try_recv() {
                 Ok(Ok(message)) => {
                     drain_session_events(self, events, handler, on_message)?;
                     if cancel_deadline.is_some()
@@ -484,19 +549,26 @@ impl SharedProcess {
                     return response_result(&message);
                 }
                 Ok(Err(error)) => return Err(AcpError::Protocol(error)),
-                Err(RecvTimeoutError::Disconnected) => {
+                Err(NotifyTryRecvError::Disconnected) => {
                     return Err(AcpError::Protocol("ACP response router closed".into()));
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(NotifyTryRecvError::Empty) => {}
             }
-            drain_session_events(self, events, handler, on_message)?;
+
+            let deadline = cancel_deadline.unwrap_or(prompt_deadline);
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) => remaining,
+                None if cancel_deadline.is_some() => return Err(AcpError::Cancelled),
+                None => return Err(AcpError::Timeout(stage)),
+            };
+            signal.wait_timeout_since(seen, remaining);
         }
     }
 }
 
 fn drain_session_events(
     process: &SharedProcess,
-    events: Option<&Receiver<SharedIncoming>>,
+    events: Option<&NotifyReceiver<SharedIncoming>>,
     handler: Option<&dyn HostRequestHandler>,
     on_message: &mut dyn FnMut(&Value),
 ) -> Result<(), AcpError> {
@@ -514,8 +586,8 @@ fn drain_session_events(
                 }
             }
             Ok(Err(error)) => return Err(AcpError::Protocol(error)),
-            Err(TryRecvError::Empty) => return Ok(()),
-            Err(TryRecvError::Disconnected) => {
+            Err(NotifyTryRecvError::Empty) => return Ok(()),
+            Err(NotifyTryRecvError::Disconnected) => {
                 return Err(AcpError::Protocol("ACP session router closed".into()));
             }
         }

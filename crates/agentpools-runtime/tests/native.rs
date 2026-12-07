@@ -54,6 +54,7 @@ fn v2_rejects_unknown_runtime_and_non_text_prompts() {
     let prompt = RuntimePrompt {
         content: vec![json!({"type":"image","data":"..."})],
         activity: None,
+        stream: None,
     };
     assert!(lease.ask(prompt).is_err());
     assert_eq!(
@@ -532,4 +533,74 @@ fn shared_acp_v2_forwards_activity_details_and_usage() {
             .is_empty()
     );
     let _ = std::fs::remove_file(log_path);
+}
+
+#[test]
+fn streaming_works_across_codex_pi_and_acp_and_early_close_cancels() {
+    use agentpools::{CancellationToken, ShutdownMode, stream_channel_with_cancellation};
+    use std::time::{Duration, Instant};
+
+    let program = env!("CARGO_BIN_EXE_mock_runtime");
+    let cwd = std::env::current_dir().unwrap();
+
+    for shared_process in [false, true] {
+        let options = json!({
+            "apiVersion": 2,
+            "sharedProcess": shared_process,
+            "agents": [
+                { "runtime": "codexAppServer", "program": program, "args": ["codex"], "cwd": cwd },
+                { "runtime": "piRpc", "program": program, "args": ["pi"], "cwd": cwd },
+                { "runtime": "acp", "program": program, "args": ["acp"], "cwd": cwd }
+            ]
+        });
+        let mut pool = build_pool(&options.to_string()).unwrap();
+
+        for (index, expected) in [(0, "codex:hello:1"), (1, "pi:hello:1"), (2, "mock:hello")] {
+            let mut lease = pool.acquire_to(index).unwrap();
+            let token = CancellationToken::default();
+            let (tx, rx) = stream_channel_with_cancellation(64, token.clone());
+            let pending = lease
+                .start_ask_with_cancellation(RuntimePrompt::text("hello").with_stream(tx), token)
+                .unwrap();
+            let events: Vec<_> = rx.collect();
+            let response = pending.wait().unwrap();
+            assert_eq!(response.text, expected);
+            let deltas: String = events
+                .iter()
+                .filter(|event| event.kind == "text_delta")
+                .filter_map(|event| event.text.as_deref())
+                .collect();
+            assert_eq!(
+                deltas, expected,
+                "shared_process={shared_process} index={index}"
+            );
+            assert_eq!(events.first().map(|e| e.kind), Some("turn_started"));
+            assert_eq!(events.last().map(|e| e.kind), Some("turn_ended"));
+            lease.finish().unwrap();
+        }
+
+        // Closing the stream receiver early cancels an in-flight Codex turn promptly
+        // and leaves the lease reusable.
+        let mut lease = pool.acquire_to(0).unwrap();
+        let token = CancellationToken::default();
+        let (tx, rx) = stream_channel_with_cancellation(64, token.clone());
+        let started = Instant::now();
+        let pending = lease
+            .start_ask_with_cancellation(RuntimePrompt::text("wait:hello").with_stream(tx), token)
+            .unwrap();
+        let first = rx.recv().expect("turn_started must arrive before delay");
+        assert_eq!(first.kind, "turn_started");
+        rx.close();
+        let err = pending.wait().unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            err.to_string().to_lowercase().contains("cancel"),
+            "got: {err}"
+        );
+        let reused = lease.ask(RuntimePrompt::text("after-break")).unwrap();
+        assert!(reused.text.starts_with("codex:after-break:"));
+        lease.finish().unwrap();
+
+        assert!(pool.shutdown(ShutdownMode::Drain).close_errors.is_empty());
+    }
 }

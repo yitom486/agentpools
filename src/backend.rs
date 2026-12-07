@@ -34,4 +34,14 @@ pub trait AgentBackend: Send + Sync + 'static {
     type Session: AgentSession<Self::Request, Self::Response, Self::Error> + 'static;
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error>;
+
+    /// Opens a session while observing cooperative cancellation when supported.
+    /// Defaults to [`AgentBackend::open`] for backwards compatibility.
+    fn open_with_cancellation(
+        &self,
+        config: &Self::Config,
+        _cancellation: &CancellationToken,
+    ) -> Result<Self::Session, Self::Error> {
+        self.open(config)
+    }
 }

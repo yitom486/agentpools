@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Mapping, Optional, Union
+from typing import Any, AsyncIterator, Mapping, Optional, Union
 
 from ._native import NativeAgentPool as _NativeAgentPool
 from ._native import NativeSessionLease as _NativeSessionLease
@@ -43,6 +43,38 @@ class SessionLease:
                 native.cancel()
                 raise
             return json.loads(response_json)
+
+    async def stream(
+        self, prompt: Union[str, Mapping[str, Any]]
+    ) -> AsyncIterator[dict[str, Any]]:
+        if self._finishing or self._native is None:
+            raise RuntimeError("session lease is finished")
+        async with self._lock:
+            native = self._native
+            if self._finishing or native is None:
+                raise RuntimeError("session lease is finished")
+            encoded = _encode_prompt(prompt)
+            native_stream = native.open_stream()
+            ask_task = asyncio.create_task(
+                asyncio.to_thread(native.ask_stream, encoded, native_stream)
+            )
+            try:
+                while True:
+                    raw = await asyncio.to_thread(native_stream.next_event_json)
+                    if raw is None:
+                        break
+                    yield json.loads(raw)
+                await ask_task
+            except asyncio.CancelledError:
+                native_stream.close()
+                raise
+            finally:
+                native_stream.close()
+                if not ask_task.done():
+                    try:
+                        await ask_task
+                    except BaseException:
+                        pass
 
     def cancel(self) -> None:
         if self._native is not None:

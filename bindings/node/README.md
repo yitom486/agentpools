@@ -64,6 +64,11 @@ async function main() {
       // 第二轮追问（历史上下文完整保留在同一进程中）
       const res2 = await lease.ask('请为它添加单元测试用例。');
       console.log('追问回复:', res2.text);
+
+      // 或者使用流式迭代实时接收文本增量与工具调用事件
+      for await (const event of lease.stream('请总结上述修改要点。')) {
+        if (event.kind === 'text_delta') process.stdout.write(event.text);
+      }
     } finally {
       // 3. 释放租借，Worker 归还池中
       await lease.finish();

@@ -79,9 +79,28 @@ export interface ActivityEvent {
   atMs: number
 }
 
+export interface StreamEvent {
+  kind:
+    | 'turn_started'
+    | 'text_delta'
+    | 'thought_delta'
+    | 'tool_call'
+    | 'tool_call_update'
+    | 'usage'
+    | 'activity'
+    | 'turn_ended'
+    | 'cancelled'
+  turnId: string | null
+  text?: string
+  detail?: string
+  data?: Record<string, unknown>
+  atMs: number
+}
+
 export class SessionLease {
   readonly agentIndex: number
   ask(prompt: string | AgentPrompt): Promise<AgentResponse>
+  stream(prompt: string | AgentPrompt): AsyncGenerator<StreamEvent, AgentResponse, void>
   /** Cooperative cancel for the active ask; safe when idle. */
   cancel(): void
   /** Drain turn-activity markers recorded since the last call; never blocks. */

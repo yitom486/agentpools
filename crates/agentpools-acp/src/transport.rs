@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::time::Instant;
 
+use agentpools::CancellationToken;
 use agentpools_transport::{JsonProcess, ProcessConfig, TransportError};
 use serde_json::Value;
 
@@ -46,8 +47,14 @@ impl Transport {
         self.inner.send(message).map_err(AcpError::from)
     }
 
-    pub(crate) fn receive(&mut self, timeout: Duration) -> Result<Option<Value>, AcpError> {
-        self.inner.receive(timeout).map_err(AcpError::from)
+    pub(crate) fn receive_until(
+        &mut self,
+        deadline: Instant,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Value, AcpError> {
+        self.inner
+            .receive_fresh(deadline, cancellation)
+            .map_err(AcpError::from)
     }
 
     pub(crate) fn terminate(&mut self) -> Result<(), AcpError> {

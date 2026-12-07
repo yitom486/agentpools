@@ -2,15 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agentpools::{ActivitySink, AgentBackend, AgentSession, CancellationToken, record_activity};
-use agentpools_transport::{ProcessConfig, SharedIncoming, SharedJsonProcess};
+use agentpools::{AgentBackend, AgentSession, CancellationToken, StreamEvent, emit_stream};
+use agentpools_transport::{
+    NotifyReceiver, NotifyRecvError, ProcessConfig, SharedIncoming, SharedJsonProcess,
+};
 use serde_json::{Value, json};
 
-use crate::{CodexConfig, CodexError, CodexPrompt, CodexResponse};
+use crate::{CodexConfig, CodexError, CodexPrompt, CodexResponse, CodexTurnObserver};
 
 /// Opt-in Codex backend that multiplexes independent sessions over a single
 /// `codex app-server` process. Each session owns its own `threadId`.
@@ -33,7 +34,15 @@ impl AgentBackend for SharedCodexBackend {
     type Session = SharedCodexSession;
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
-        self.manager.open(config)
+        self.manager.open(config, None)
+    }
+
+    fn open_with_cancellation(
+        &self,
+        config: &Self::Config,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Session, Self::Error> {
+        self.manager.open(config, Some(cancellation))
     }
 }
 
@@ -68,9 +77,16 @@ impl ProcessSignature {
 }
 
 impl SharedCodexManager {
-    fn open(&self, config: &CodexConfig) -> Result<SharedCodexSession, CodexError> {
+    fn open(
+        &self,
+        config: &CodexConfig,
+        open_cancellation: Option<&CancellationToken>,
+    ) -> Result<SharedCodexSession, CodexError> {
         if !config.cwd.is_absolute() {
             return Err(CodexError::InvalidConfig("cwd must be absolute"));
+        }
+        if open_cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CodexError::Cancelled);
         }
         let signature = ProcessSignature::from_config(config);
         let process = {
@@ -89,7 +105,7 @@ impl SharedCodexManager {
                 process.clone()
             } else {
                 state.process = None;
-                let process = SharedCodexProcess::spawn(config)?;
+                let process = SharedCodexProcess::spawn(config, open_cancellation)?;
                 state.signature = Some(signature);
                 state.process = Some(process.clone());
                 process
@@ -116,6 +132,7 @@ impl SharedCodexManager {
             params,
             config.handshake_timeout,
             "thread/start",
+            open_cancellation,
         )?;
         let thread_id = created
             .pointer("/thread/id")
@@ -135,7 +152,6 @@ impl SharedCodexManager {
             close_timeout: config.close_timeout,
             closed: false,
             effort: config.effort.clone(),
-            activity: None,
         })
     }
 }
@@ -147,13 +163,12 @@ impl SharedCodexManager {
 pub struct SharedCodexSession {
     process: SharedCodexProcess,
     thread_id: String,
-    events: Receiver<SharedIncoming>,
+    events: NotifyReceiver<SharedIncoming>,
     ephemeral: bool,
     prompt_timeout: Duration,
     close_timeout: Duration,
     closed: bool,
     effort: Option<String>,
-    activity: Option<ActivitySink>,
 }
 
 impl SharedCodexSession {
@@ -176,10 +191,12 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for SharedCodexSession
             return Err(CodexError::Protocol("session already closed".into()));
         }
         if cancellation.is_cancelled() {
+            emit_stream(&request.stream, StreamEvent::cancelled(None));
             return Err(CodexError::Cancelled);
         }
         let text = request.extract_text()?;
-        self.activity = request.activity.clone();
+        let activity = request.activity;
+        let stream = request.stream;
 
         let mut turn_params = json!({
             "threadId": self.thread_id,
@@ -188,17 +205,26 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for SharedCodexSession
         if let Some(effort) = &self.effort {
             turn_params["effort"] = json!(effort);
         }
-        let start_res =
-            self.process
-                .call("turn/start", turn_params, self.prompt_timeout, "turn/start")?;
+        let start_res = match self.process.call(
+            "turn/start",
+            turn_params,
+            self.prompt_timeout,
+            "turn/start",
+            Some(cancellation),
+        ) {
+            Ok(result) => result,
+            Err(CodexError::Cancelled) => {
+                emit_stream(&stream, StreamEvent::cancelled(None));
+                return Err(CodexError::Cancelled);
+            }
+            Err(error) => return Err(error),
+        };
         let turn_id = start_res
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or_else(|| CodexError::Protocol("turn/start returned no turn id".into()))?
             .to_owned();
-        record_activity(&self.activity, "turn_started", Some(turn_id.clone()));
-
-        let mut answer = String::new();
+        let mut observer = CodexTurnObserver::new(turn_id.clone(), activity, stream);
         let mut cancel_sent = false;
         let deadline = Instant::now() + self.prompt_timeout;
 
@@ -212,61 +238,41 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for SharedCodexSession
                     }),
                     self.close_timeout,
                     "turn/interrupt",
+                    None,
                 );
-                record_activity(&self.activity, "cancelled", Some(turn_id.clone()));
+                observer.record_cancelled();
                 cancel_sent = true;
             }
 
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(CodexError::Timeout("turn"))?;
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                return Err(CodexError::Timeout("turn"));
+            }
+            let wait_deadline = if cancel_sent {
+                deadline.min(Instant::now() + self.close_timeout.min(Duration::from_millis(50)))
+            } else {
+                deadline
+            };
 
             let event = match self
                 .events
-                .recv_timeout(remaining.min(Duration::from_millis(50)))
+                .recv_until(wait_deadline, (!cancel_sent).then_some(cancellation))
             {
                 Ok(Ok(event)) => event,
                 Ok(Err(err)) => return Err(CodexError::Protocol(err)),
-                Err(RecvTimeoutError::Timeout) => {
+                Err(NotifyRecvError::Cancelled) => continue,
+                Err(NotifyRecvError::Timeout) => {
                     if cancel_sent {
                         return Err(CodexError::Cancelled);
                     }
-                    continue;
+                    return Err(CodexError::Timeout("turn"));
                 }
-                Err(RecvTimeoutError::Disconnected) => {
+                Err(NotifyRecvError::Disconnected) => {
                     return Err(CodexError::Protocol("Codex router closed".into()));
                 }
             };
-            record_activity(&self.activity, "activity", Some(turn_id.clone()));
 
-            match event.get("method").and_then(Value::as_str) {
-                Some("item/completed") => {
-                    let item = &event["params"]["item"];
-                    if item["type"] == "agentMessage"
-                        && item["phase"].as_str().is_none_or(|p| p == "final_answer")
-                        && let Some(text) = item["text"].as_str()
-                    {
-                        answer = text.to_owned();
-                    }
-                }
-                Some("turn/completed") => {
-                    let event_turn_id = event.pointer("/params/turn/id").and_then(Value::as_str);
-                    if event_turn_id == Some(&turn_id) {
-                        let turn = &event["params"]["turn"];
-                        if turn["status"] != "completed" {
-                            return Err(CodexError::Remote(turn["error"].to_string()));
-                        }
-                        if answer.is_empty() {
-                            return Err(CodexError::NoOutput);
-                        }
-                        record_activity(&self.activity, "turn_ended", Some(turn_id.clone()));
-                        return Ok(CodexResponse {
-                            text: answer,
-                            stop_reason: "completed".into(),
-                        });
-                    }
-                }
-                _ => {}
+            if let Some(outcome) = observer.observe_event(&event) {
+                return outcome;
             }
         }
     }
@@ -287,6 +293,7 @@ impl AgentSession<CodexPrompt, CodexResponse, CodexError> for SharedCodexSession
                 }),
                 self.close_timeout.min(Duration::from_secs(1)),
                 "thread/delete",
+                None,
             );
             // Ephemeral threads are never persisted server-side, so there is
             // nothing to delete; any other delete failure still counts.
@@ -323,7 +330,10 @@ fn codex_route_key(message: &Value) -> Option<&str> {
 }
 
 impl SharedCodexProcess {
-    fn spawn(config: &CodexConfig) -> Result<Self, CodexError> {
+    fn spawn(
+        config: &CodexConfig,
+        open_cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, CodexError> {
         let mut process_config = ProcessConfig::new(&config.program, &config.cwd);
         process_config.args = config.args.iter().map(Into::into).collect();
         process_config.env = config
@@ -353,6 +363,7 @@ impl SharedCodexProcess {
             }),
             config.handshake_timeout,
             "initialize",
+            open_cancellation,
         )?;
         process.send(&json!({"method": "initialized", "params": {}}))?;
 
@@ -367,7 +378,10 @@ impl SharedCodexProcess {
         self.0.is_alive()
     }
 
-    fn register_session(&self, thread_id: &str) -> Result<Receiver<SharedIncoming>, CodexError> {
+    fn register_session(
+        &self,
+        thread_id: &str,
+    ) -> Result<NotifyReceiver<SharedIncoming>, CodexError> {
         self.0.register_session(thread_id).map_err(CodexError::from)
     }
 
@@ -385,6 +399,7 @@ impl SharedCodexProcess {
         params: Value,
         timeout: Duration,
         stage: &'static str,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<Value, CodexError> {
         let (id, pending) = self.0.begin_request();
         self.send(&json!({
@@ -393,7 +408,7 @@ impl SharedCodexProcess {
             "params": params
         }))?;
 
-        match pending.recv_timeout(timeout) {
+        match pending.recv_until(Instant::now() + timeout, cancellation) {
             Ok(Ok(message)) => {
                 if let Some(error) = message.get("error") {
                     let msg = error
@@ -405,8 +420,9 @@ impl SharedCodexProcess {
                 Ok(message.get("result").cloned().unwrap_or(Value::Null))
             }
             Ok(Err(err)) => Err(CodexError::Protocol(err)),
-            Err(RecvTimeoutError::Timeout) => Err(CodexError::Timeout(stage)),
-            Err(RecvTimeoutError::Disconnected) => {
+            Err(NotifyRecvError::Timeout) => Err(CodexError::Timeout(stage)),
+            Err(NotifyRecvError::Cancelled) => Err(CodexError::Cancelled),
+            Err(NotifyRecvError::Disconnected) => {
                 Err(CodexError::Protocol("Codex router disconnected".into()))
             }
         }

@@ -82,6 +82,11 @@ async with await pool.acquire() as lease:
 
     # 支持通过 drain_events() 查看轮次心跳事件，或通过 lease.cancel() 中断活跃请求
     events = lease.drain_events()
+
+    # 或者使用 async for 实时流式消费增量事件
+    async for event in lease.stream("请总结上述修改。"):
+        if event["kind"] == "text_delta":
+            print(event["text"], end="", flush=True)
 ```
 
 ---

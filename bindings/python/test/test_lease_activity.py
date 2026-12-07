@@ -97,6 +97,42 @@ class LeaseActivityTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await lease.finish()
 
+    async def test_stream_yields_deltas_across_runtimes_and_early_break_cancels(self):
+        async with AgentPool({
+            "apiVersion": 2,
+            "agents": [
+                {"runtime": "codexAppServer", "program": str(MOCK), "args": ["codex"], "cwd": str(ROOT)},
+                {"runtime": "piRpc", "program": str(MOCK), "args": ["pi"], "cwd": str(ROOT)},
+                {"runtime": "acp", "program": str(MOCK), "args": ["acp"], "cwd": str(ROOT)},
+            ],
+        }) as pool:
+            for index, expected in ((0, "codex:hello:1"), (1, "pi:hello:1"), (2, "mock:hello")):
+                async with await pool.acquire(index) as lease:
+                    events = []
+                    async for event in lease.stream("hello"):
+                        events.append(event)
+                    self.assertEqual(events[0]["kind"], "turn_started")
+                    self.assertEqual(events[-1]["kind"], "turn_ended")
+                    text = "".join(e["text"] for e in events if e["kind"] == "text_delta")
+                    self.assertEqual(text, expected)
+                    if index == 2:
+                        self.assertTrue(any(e["kind"] == "thought_delta" for e in events))
+                        self.assertTrue(any(e["kind"] == "tool_call" for e in events))
+                        self.assertTrue(any(e["kind"] == "usage" and e["data"]["totalTokens"] == 19 for e in events))
+
+        async with codex_pool() as pool:
+            async with await pool.acquire() as lease:
+                started = time.monotonic()
+                seen = []
+                async for event in lease.stream("wait:hello"):
+                    seen.append(event["kind"])
+                    if event["kind"] == "turn_started":
+                        break
+                self.assertEqual(seen, ["turn_started"])
+                self.assertLess(time.monotonic() - started, 2.5)
+                res = await lease.ask("again")
+                self.assertIn("codex:again", res["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
