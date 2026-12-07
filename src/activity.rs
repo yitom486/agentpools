@@ -7,6 +7,7 @@
 //! absence of markers never fails a turn, and runtimes without protocol
 //! visibility simply record nothing.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,6 +51,7 @@ impl ActivityEvent {
     }
 
     pub fn to_json_string(&self) -> String {
+        let kind = json_escape(self.kind);
         let turn = self
             .turn_id
             .as_deref()
@@ -58,15 +60,13 @@ impl ActivityEvent {
             .unwrap_or_else(|| "null".to_owned());
         match self.detail.as_deref() {
             Some(detail) => format!(
-                "{{\"kind\":\"{}\",\"turnId\":{},\"detail\":\"{}\",\"atMs\":{}}}",
-                self.kind,
-                turn,
+                "{{\"kind\":\"{kind}\",\"turnId\":{turn},\"detail\":\"{}\",\"atMs\":{}}}",
                 json_escape(detail),
                 self.at_ms
             ),
             None => format!(
-                "{{\"kind\":\"{}\",\"turnId\":{},\"atMs\":{}}}",
-                self.kind, turn, self.at_ms
+                "{{\"kind\":\"{kind}\",\"turnId\":{turn},\"atMs\":{}}}",
+                self.at_ms
             ),
         }
     }
@@ -81,6 +81,9 @@ fn json_escape(value: &str) -> String {
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                let _ = write!(escaped, "\\u{:04x}", ch as u32);
+            }
             _ => escaped.push(ch),
         }
     }
@@ -123,4 +126,36 @@ pub fn drain_activity(sink: &ActivitySink) -> Vec<ActivityEvent> {
     sink.lock()
         .map(|mut events| std::mem::take(&mut *events))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActivityEvent, json_escape};
+
+    #[test]
+    fn json_escape_handles_all_control_characters_and_delimiters() {
+        let raw = "a\"b\\c\nd\re\tf\x00g\x08h\x0ci\x1b[31mred\x1b[0m";
+        let escaped = json_escape(raw);
+        assert_eq!(
+            escaped,
+            "a\\\"b\\\\c\\nd\\re\\tf\\u0000g\\u0008h\\u000ci\\u001b[31mred\\u001b[0m"
+        );
+    }
+
+    #[test]
+    fn to_json_string_renders_with_and_without_optional_fields() {
+        let bare = ActivityEvent::new("turn_started", None);
+        let bare_json = bare.to_json_string();
+        assert!(bare_json.starts_with("{\"kind\":\"turn_started\",\"turnId\":null,\"atMs\":"));
+        assert!(!bare_json.contains("\"detail\""));
+
+        let detailed = ActivityEvent::with_detail(
+            "activity",
+            Some("turn-\"1\"\\x\x1b".into()),
+            "tool \x1b[31m\"run\"\nline\x08",
+        );
+        let detailed_json = detailed.to_json_string();
+        assert!(detailed_json.contains("\"turnId\":\"turn-\\\"1\\\"\\\\x\\u001b\""));
+        assert!(detailed_json.contains("\"detail\":\"tool \\u001b[31m\\\"run\\\"\\nline\\u0008\""));
+    }
 }

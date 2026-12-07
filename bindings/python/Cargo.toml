@@ -8,6 +8,8 @@ include = ["Cargo.toml", "src/**"]
 [lib]
 name = "_native"
 crate-type = ["cdylib"]
+test = false
+doctest = false
 
 [dependencies]
 agentpools = { path = "../.." }

@@ -6,9 +6,9 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -453,26 +453,32 @@ mod win_job {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x2000;
 
     // ABI locks: the OS validates buffer length exactly.
-    const _: [(); 64] = [(); size_of::<BasicLimitInfo>()];
     const _: [(); 48] = [(); size_of::<IoCounters>()];
+    #[cfg(target_pointer_width = "64")]
+    const _: [(); 64] = [(); size_of::<BasicLimitInfo>()];
+    #[cfg(target_pointer_width = "64")]
     const _: [(); 144] = [(); size_of::<ExtendedLimitInfo>()];
+    #[cfg(target_pointer_width = "32")]
+    const _: [(); 48] = [(); size_of::<BasicLimitInfo>()];
+    #[cfg(target_pointer_width = "32")]
+    const _: [(); 112] = [(); size_of::<ExtendedLimitInfo>()];
 
     unsafe extern "system" {
-        safe fn CreateJobObjectW(attributes: *const core::ffi::c_void, name: *const u16) -> Handle;
-        safe fn SetInformationJobObject(
+        fn CreateJobObjectW(attributes: *const core::ffi::c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
             job: Handle,
             info_class: Dword,
             info: *const core::ffi::c_void,
             info_len: Dword,
         ) -> Bool;
-        safe fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
-        safe fn CloseHandle(object: Handle) -> Bool;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn CloseHandle(object: Handle) -> Bool;
     }
 
     impl WindowsJob {
         pub(super) fn contain(process: Handle) -> Option<Self> {
-            // Raw job/create/assign syscalls with valid local buffers; null handles checked.
-            let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+            // SAFETY: null security attributes and unnamed job object are valid Win32 inputs.
+            let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
             if job.is_null() {
                 return None;
             }
@@ -502,18 +508,25 @@ mod win_job {
                 peak_job_memory_used: 0,
             };
             // Best-effort containment: nested-job conflicts fall back to plain spawn.
-            if SetInformationJobObject(
-                job,
-                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                (&raw const info).cast(),
-                size_of::<ExtendedLimitInfo>() as Dword,
-            ) == 0
+            // SAFETY: `job` is a live handle and `&raw const info` points to an initialized
+            // `ExtendedLimitInfo` whose exact size matches `JOB_OBJECT_EXTENDED_LIMIT_INFORMATION`.
+            if unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&raw const info).cast(),
+                    size_of::<ExtendedLimitInfo>() as Dword,
+                )
+            } == 0
             {
-                CloseHandle(job);
+                // SAFETY: `job` is a valid owned Win32 handle.
+                unsafe { CloseHandle(job) };
                 return None;
             }
-            if AssignProcessToJobObject(job, process) == 0 {
-                CloseHandle(job);
+            // SAFETY: `job` and `process` are live Win32 handles.
+            if unsafe { AssignProcessToJobObject(job, process) } == 0 {
+                // SAFETY: `job` is a valid owned Win32 handle.
+                unsafe { CloseHandle(job) };
                 return None;
             }
             Some(Self { handle: job })
@@ -522,12 +535,59 @@ mod win_job {
 
     impl Drop for WindowsJob {
         fn drop(&mut self) {
-            CloseHandle(self.handle);
+            // SAFETY: `self.handle` is owned exclusively by `WindowsJob` and closed once on drop.
+            unsafe { CloseHandle(self.handle) };
         }
     }
 
     // Handles are only closed on drop; never shared across threads unsafely.
     unsafe impl Send for WindowsJob {}
+}
+
+/// Maximum length of a single line-delimited JSON message read from child stdout.
+pub const MAX_JSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+const CHANNEL_CAPACITY: usize = 4096;
+
+/// Payload pushed to shared-process request waiters and session event streams.
+pub type SharedIncoming = Result<Value, String>;
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    out: &mut String,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    out.clear();
+    let mut bytes = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("reading child stdout: {err}")),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+        if bytes.len().saturating_add(take) > max_bytes {
+            reader.consume(take);
+            return Err(format!(
+                "JSON line exceeded maximum length ({max_bytes} bytes)"
+            ));
+        }
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+    let len = bytes.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    *out = String::from_utf8(bytes)
+        .map_err(|err| format!("reading child stdout: invalid UTF-8: {err}"))?;
+    Ok(len)
 }
 
 impl JsonProcess {
@@ -540,15 +600,14 @@ impl JsonProcess {
             .take_stdout()
             .ok_or_else(|| TransportError::Protocol("missing child stdout pipe".into()))?;
 
-        let (sender, incoming) = mpsc::channel();
+        let (sender, incoming) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let reader = thread::Builder::new()
             .name("agentpools-transport-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    match read_bounded_line(&mut reader, &mut line, MAX_JSON_LINE_BYTES) {
                         Ok(0) => break,
                         Ok(_) => {
                             let trimmed = line.trim();
@@ -562,7 +621,7 @@ impl JsonProcess {
                             }
                         }
                         Err(err) => {
-                            let _ = sender.send(Err(format!("reading child stdout: {err}")));
+                            let _ = sender.send(Err(err));
                             break;
                         }
                     }
@@ -709,6 +768,268 @@ impl Drop for JsonProcess {
     }
 }
 
+/// Shared line-delimited JSON stdio process that multiplexes RPC requests and
+/// session-scoped notifications/requests over one child process.
+pub struct SharedJsonProcess {
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<ContainedChild>,
+    stderr: StderrTail,
+    alive: AtomicBool,
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<u64, SyncSender<SharedIncoming>>>,
+    sessions: Mutex<HashMap<String, SyncSender<SharedIncoming>>>,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    process_id: u32,
+    route_key: fn(&Value) -> Option<&str>,
+    on_unrouted: Option<fn(&SharedJsonProcess, &Value)>,
+}
+
+/// In-flight RPC waiter registered on a [`SharedJsonProcess`].
+/// Dropping it removes its pending entry so timeouts/errors never leak slots.
+pub struct PendingRequest {
+    process: Arc<SharedJsonProcess>,
+    id: u64,
+    receiver: Receiver<SharedIncoming>,
+}
+
+impl PendingRequest {
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<SharedIncoming, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.process
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
+}
+
+impl SharedJsonProcess {
+    pub fn spawn(
+        config: &ProcessConfig,
+        reader_thread_name: &str,
+        route_key: fn(&Value) -> Option<&str>,
+        on_unrouted: Option<fn(&SharedJsonProcess, &Value)>,
+    ) -> Result<Arc<Self>, TransportError> {
+        let mut child = ContainedChild::spawn(config)?;
+        let stdin = child
+            .take_stdin()
+            .ok_or_else(|| TransportError::Protocol("missing child stdin pipe".into()))?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| TransportError::Protocol("missing child stdout pipe".into()))?;
+        let process_id = child.process_id();
+        let stderr = child.stderr_tail_handle();
+        let process = Arc::new(Self {
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            stderr,
+            alive: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            reader: Mutex::new(None),
+            process_id,
+            route_key,
+            on_unrouted,
+        });
+        let weak = Arc::downgrade(&process);
+        let reader = thread::Builder::new()
+            .name(reader_thread_name.into())
+            .spawn(move || read_shared_messages(stdout, weak))
+            .map_err(TransportError::Spawn)?;
+        *process
+            .reader
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(reader);
+        Ok(process)
+    }
+
+    pub fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    pub fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut child) = self.child.try_lock()
+            && !child.is_alive()
+        {
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn register_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Receiver<SharedIncoming>, TransportError> {
+        let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if sessions.contains_key(session_id) {
+            return Err(TransportError::Protocol(format!(
+                "process reused active session id {session_id}"
+            )));
+        }
+        sessions.insert(session_id.to_string(), sender);
+        Ok(receiver)
+    }
+
+    pub fn unregister_session(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(session_id);
+    }
+
+    pub fn send(&self, message: &Value) -> Result<(), TransportError> {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|error| error.into_inner());
+        serde_json::to_writer(&mut *stdin, message)
+            .map_err(|err| TransportError::Protocol(format!("encoding request failed: {err}")))?;
+        stdin.write_all(b"\n").map_err(TransportError::Io)?;
+        stdin.flush().map_err(TransportError::Io)
+    }
+
+    pub fn begin_request(self: &Arc<Self>) -> (u64, PendingRequest) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, sender);
+        (
+            id,
+            PendingRequest {
+                process: Arc::clone(self),
+                id,
+                receiver,
+            },
+        )
+    }
+
+    fn dispatch(&self, message: Value) {
+        if message.get("method").and_then(Value::as_str).is_some() {
+            let key = (self.route_key)(&message).map(str::to_owned);
+            let sender = key.as_deref().and_then(|key| {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(key)
+                    .cloned()
+            });
+            if let Some(sender) = sender {
+                match sender.try_send(Ok(message)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                        if let Some(key) = key {
+                            self.unregister_session(&key);
+                        }
+                    }
+                }
+            } else if let Some(on_unrouted) = self.on_unrouted {
+                on_unrouted(self, &message);
+            }
+        } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+            let sender = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+            if let Some(sender) = sender {
+                let _ = sender.try_send(Ok(message));
+            }
+        }
+    }
+
+    fn fail_all(&self, error: String) {
+        self.alive.store(false, Ordering::Release);
+        let error = match self.stderr.snapshot_settled(Duration::from_millis(50)) {
+            Some(stderr) => format!("{error}; stderr: {stderr}"),
+            None => error,
+        };
+        let pending = std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for sender in pending.into_values() {
+            let _ = sender.try_send(Err(error.clone()));
+        }
+        let sessions = std::mem::take(
+            &mut *self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for sender in sessions.into_values() {
+            let _ = sender.try_send(Err(error.clone()));
+        }
+    }
+}
+
+impl Drop for SharedJsonProcess {
+    fn drop(&mut self) {
+        let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let _ = child.terminate(reader, Duration::from_millis(500));
+    }
+}
+
+fn read_shared_messages(stdout: impl Read, process: Weak<SharedJsonProcess>) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        match read_bounded_line(&mut reader, &mut line, MAX_JSON_LINE_BYTES) {
+            Ok(0) => {
+                if let Some(process) = process.upgrade() {
+                    process.fail_all("process stdout closed".into());
+                }
+                break;
+            }
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(message) => {
+                        let Some(process) = process.upgrade() else {
+                            break;
+                        };
+                        process.dispatch(message);
+                    }
+                    Err(error) => {
+                        if let Some(process) = process.upgrade() {
+                            process.fail_all(format!("invalid JSON record: {error}"));
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(process) = process.upgrade() {
+                    process.fail_all(error);
+                }
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,13 +1069,16 @@ mod tests {
         #[cfg(windows)]
         {
             // Query-then-close a process handle; null handle means gone.
-            let handle = open_process(QUERY_LIMITED, 0, pid);
+            // SAFETY: `pid` is a plain integer process ID; handle validity is checked before use.
+            let handle = unsafe { open_process(QUERY_LIMITED, 0, pid) };
             if handle.is_null() {
                 return false;
             }
             let mut code: u32 = 0;
-            let ok = exit_code(handle, &mut code) != 0;
-            close_handle(handle);
+            // SAFETY: `handle` is non-null and `&mut code` points to a valid `u32`.
+            let ok = unsafe { exit_code(handle, &mut code) } != 0;
+            // SAFETY: `handle` is a valid Win32 handle opened above.
+            unsafe { close_handle(handle) };
             ok && code == STILL_ACTIVE
         }
         #[cfg(not(any(unix, windows)))]
@@ -771,11 +1095,11 @@ mod tests {
         pub(super) const QUERY_LIMITED: u32 = 0x1000;
         unsafe extern "system" {
             #[link_name = "OpenProcess"]
-            pub(super) safe fn open_process(access: u32, inherit: i32, pid: u32) -> Handle;
+            pub(super) fn open_process(access: u32, inherit: i32, pid: u32) -> Handle;
             #[link_name = "GetExitCodeProcess"]
-            pub(super) safe fn exit_code(handle: Handle, code: *mut u32) -> i32;
+            pub(super) fn exit_code(handle: Handle, code: *mut u32) -> i32;
             #[link_name = "CloseHandle"]
-            pub(super) safe fn close_handle(handle: Handle) -> i32;
+            pub(super) fn close_handle(handle: Handle) -> i32;
         }
     }
 
@@ -891,5 +1215,47 @@ mod tests {
         drop(guard);
         let snap = tail.snapshot().expect("snapshot present");
         assert!(snap.ends_with("FINAL_TAIL_MARKER"));
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_limit_and_handles_eof() {
+        let mut cursor = BufReader::new(io::Cursor::new(b"{\"ok\":1}\nsecond\n".as_slice()));
+        let mut out = String::new();
+        assert_eq!(read_bounded_line(&mut cursor, &mut out, 64).unwrap(), 9);
+        assert_eq!(out, "{\"ok\":1}\n");
+        assert_eq!(read_bounded_line(&mut cursor, &mut out, 64).unwrap(), 7);
+        assert_eq!(out, "second\n");
+        assert_eq!(read_bounded_line(&mut cursor, &mut out, 64).unwrap(), 0);
+
+        let oversized = vec![b'x'; 128];
+        let mut over_cursor = BufReader::new(io::Cursor::new(oversized));
+        let err = read_bounded_line(&mut over_cursor, &mut out, 64).unwrap_err();
+        assert!(err.contains("maximum length (64 bytes)"), "got: {err}");
+    }
+
+    #[test]
+    fn shared_process_rejects_duplicate_session_and_cleans_pending_on_drop() {
+        let process = SharedJsonProcess::spawn(
+            &sleeper_config(),
+            "agentpools-test-shared-reader",
+            |msg| msg.pointer("/params/sessionId").and_then(Value::as_str),
+            None,
+        )
+        .expect("sleeper spawns");
+
+        let _rx = process
+            .register_session("s1")
+            .expect("first registration succeeds");
+        let dup_err = process
+            .register_session("s1")
+            .expect_err("duplicate session must fail");
+        assert!(dup_err.to_string().contains("reused active session id"));
+
+        let (id, pending) = process.begin_request();
+        assert!(process.pending.lock().unwrap().contains_key(&id));
+        drop(pending);
+        assert!(!process.pending.lock().unwrap().contains_key(&id));
+
+        process.unregister_session("s1");
     }
 }

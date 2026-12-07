@@ -672,3 +672,79 @@ fn shared_acp_crash_captures_stderr_and_auto_respawns() {
     let _ = fs::remove_file(path);
     let _ = fs::remove_file(marker);
 }
+
+#[test]
+fn standalone_acp_cancel_with_remote_error_returns_cancelled_and_closes_session() {
+    use agentpools::{activity_sink, drain_activity};
+
+    let (config, path) = test_config("cancel-error");
+    let mut pool = pool(config);
+    let mut lease = pool.acquire().unwrap();
+    let sink = activity_sink();
+    let token = CancellationToken::default();
+    let cancellation = token.clone();
+    let prompt = AcpPrompt::text("wait").with_activity(sink.clone());
+
+    let (result_tx, result_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = lease.ask_with_cancellation(prompt, cancellation);
+        let _ = result_tx.send(result);
+        lease
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if path.exists() && count_method(&log(&path), "session/prompt") == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(count_method(&log(&path), "session/prompt"), 1);
+    token.cancel();
+
+    let err = result_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        matches!(
+            err,
+            Err(TaskError::Run {
+                source: AcpError::Cancelled,
+                ..
+            })
+        ),
+        "expected Cancelled even when agent replies with JSON-RPC error, got: {err:?}"
+    );
+
+    let events = drain_activity(&sink);
+    assert!(
+        events.iter().any(|event| event.kind == "cancelled"),
+        "expected cancelled activity marker, got: {events:?}"
+    );
+
+    // Session was closed on cancel, so next ask opens a fresh session cleanly.
+    let mut lease = worker.join().unwrap();
+    let recovered = lease.ask(AcpPrompt::text("after cancel")).unwrap();
+    assert_eq!(recovered.text, "mock:after cancel");
+    lease.finish().unwrap();
+
+    pool.shutdown(ShutdownMode::Drain);
+    let messages = log(&path);
+    assert_eq!(count_method(&messages, "session/cancel"), 1);
+    assert_eq!(count_method(&messages, "session/new"), 2);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn activity_event_json_with_control_chars_parses_cleanly() {
+    use agentpools::ActivityEvent;
+
+    let event = ActivityEvent::with_detail(
+        "activity",
+        Some("t1".into()),
+        "tool \x1b[31mred\x1b[0m\x08\n\"q\"",
+    );
+    let parsed: Value = serde_json::from_str(&event.to_json_string())
+        .expect("ActivityEvent::to_json_string must produce valid JSON");
+    assert_eq!(parsed["kind"], "activity");
+    assert_eq!(parsed["turnId"], "t1");
+    assert_eq!(parsed["detail"], "tool \x1b[31mred\x1b[0m\x08\n\"q\"");
+}

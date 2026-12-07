@@ -26,25 +26,49 @@ class SessionLease:
     def __init__(self, native: _NativeSessionLease) -> None:
         self._native: Optional[_NativeSessionLease] = native
         self.agent_index = native.agent_index
+        self._lock = asyncio.Lock()
+        self._finishing = False
 
     async def ask(self, prompt: Union[str, Mapping[str, Any]]) -> dict[str, Any]:
-        native = self._native
-        if native is None:
+        if self._finishing or self._native is None:
             raise RuntimeError("session lease is finished")
-        encoded = await asyncio.to_thread(native.ask, _encode_prompt(prompt))
-        return json.loads(encoded)
+        async with self._lock:
+            native = self._native
+            if self._finishing or native is None:
+                raise RuntimeError("session lease is finished")
+            encoded = _encode_prompt(prompt)
+            try:
+                response_json = await asyncio.to_thread(native.ask, encoded)
+            except asyncio.CancelledError:
+                native.cancel()
+                raise
+            return json.loads(response_json)
+
+    def cancel(self) -> None:
+        if self._native is not None:
+            self._native.cancel()
+
+    def drain_events(self) -> list[dict[str, Any]]:
+        if self._native is None:
+            return []
+        return json.loads(self._native.drain_events_json())
 
     async def reset(self) -> None:
-        native = self._native
-        if native is None:
+        if self._finishing or self._native is None:
             raise RuntimeError("session lease is finished")
-        await asyncio.to_thread(native.reset)
+        async with self._lock:
+            native = self._native
+            if self._finishing or native is None:
+                raise RuntimeError("session lease is finished")
+            await asyncio.to_thread(native.reset)
 
     async def finish(self, *, reset: bool = False) -> None:
-        native = self._native
-        if native is not None:
-            self._native = None
-            await asyncio.to_thread(native.finish, reset)
+        self._finishing = True
+        async with self._lock:
+            native = self._native
+            if native is not None:
+                self._native = None
+                await asyncio.to_thread(native.finish, reset)
 
     async def __aenter__(self) -> "SessionLease":
         return self

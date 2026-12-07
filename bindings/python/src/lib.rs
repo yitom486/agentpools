@@ -1,6 +1,9 @@
 use std::sync::Mutex;
 
-use agentpools::{AgentPool, CancellationToken, LeaseHandle, SessionLease, ShutdownMode};
+use agentpools::{
+    ActivitySink, AgentPool, CancellationToken, LeaseHandle, SessionLease, ShutdownMode,
+    activity_sink, drain_activity,
+};
 use agentpools_runtime::{RuntimeBackend, RuntimePrompt, build_pool};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -79,7 +82,7 @@ impl Drop for PyAgentPool {
         if let Some(mut pool) = pool {
             let _ = std::thread::Builder::new()
                 .name("agentpools-python-finalize".into())
-                .spawn(move || drop(pool.shutdown(ShutdownMode::CancelPending)));
+                .spawn(move || drop(pool.shutdown(ShutdownMode::Force)));
         }
     }
 }
@@ -114,6 +117,8 @@ impl PyLeaseRequest {
 struct PySessionLease {
     agent_index: usize,
     lease: Mutex<Option<RuntimeLease>>,
+    activity: Mutex<Option<ActivitySink>>,
+    ask_cancellation: Mutex<Option<CancellationToken>>,
 }
 
 impl PySessionLease {
@@ -121,6 +126,18 @@ impl PySessionLease {
         Self {
             agent_index: lease.agent_index(),
             lease: Mutex::new(Some(lease)),
+            activity: Mutex::new(None),
+            ask_cancellation: Mutex::new(None),
+        }
+    }
+}
+
+struct ClearAskCancellation<'a>(&'a Mutex<Option<CancellationToken>>);
+
+impl Drop for ClearAskCancellation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
         }
     }
 }
@@ -133,16 +150,48 @@ impl PySessionLease {
     }
 
     fn ask(&self, py: Python<'_>, prompt_json: &str) -> PyResult<String> {
-        let prompt = parse_prompt(prompt_json)?;
+        let mut prompt = parse_prompt(prompt_json)?;
         py.detach(move || {
             let mut guard = self.lease.lock().unwrap_or_else(|error| error.into_inner());
             let lease = guard
                 .as_mut()
                 .ok_or_else(|| "session lease is finished".to_string())?;
-            let response = lease.ask(prompt).map_err(|error| error.to_string())?;
+            let sink = activity_sink();
+            prompt.activity = Some(sink.clone());
+            if let Ok(mut slot) = self.activity.lock() {
+                *slot = Some(sink);
+            }
+            let ask_token = CancellationToken::default();
+            if let Ok(mut slot) = self.ask_cancellation.lock() {
+                *slot = Some(ask_token.clone());
+            }
+            let _clear_token = ClearAskCancellation(&self.ask_cancellation);
+            let response = lease
+                .ask_with_cancellation(prompt, ask_token)
+                .map_err(|error| error.to_string())?;
             serde_json::to_string(&response).map_err(|error| error.to_string())
         })
         .map_err(PyRuntimeError::new_err)
+    }
+
+    fn cancel(&self) {
+        if let Ok(slot) = self.ask_cancellation.lock()
+            && let Some(token) = slot.as_ref()
+        {
+            token.cancel();
+        }
+    }
+
+    fn drain_events_json(&self) -> PyResult<String> {
+        let events = self
+            .activity
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("activity buffer unavailable"))?
+            .as_ref()
+            .map(drain_activity)
+            .unwrap_or_default();
+        let rendered: Vec<String> = events.iter().map(|event| event.to_json_string()).collect();
+        Ok(format!("[{}]", rendered.join(",")))
     }
 
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
@@ -158,23 +207,23 @@ impl PySessionLease {
 
     #[pyo3(signature = (reset = false))]
     fn finish(&self, py: Python<'_>, reset: bool) -> PyResult<()> {
-        let lease = self
-            .lease
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(lease) = lease {
-            py.detach(move || {
+        py.detach(move || {
+            let lease = self
+                .lease
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(lease) = lease {
                 if reset {
                     lease.finish_and_reset()
                 } else {
                     lease.finish()
                 }
-                .map_err(|error| error.to_string())
-            })
-            .map_err(PyRuntimeError::new_err)?;
-        }
-        Ok(())
+                .map_err(|error| error.to_string())?;
+            }
+            Ok::<(), String>(())
+        })
+        .map_err(PyRuntimeError::new_err)
     }
 }
 

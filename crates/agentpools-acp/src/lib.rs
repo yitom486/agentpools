@@ -503,11 +503,11 @@ impl AgentSession<AcpPrompt, AcpResponse, AcpError> for AcpSession {
             };
             let Some(message) = message else { continue };
             if response_id(&message) == Some(id) {
-                let result = response_result(&message)?;
-                if cancel_deadline.is_some() {
+                if cancel_deadline.is_some() || cancellation.is_cancelled() {
                     observer.record_cancelled();
                     return Err(AcpError::Cancelled);
                 }
+                let result = response_result(&message)?;
                 return observer.into_response(&result);
             }
             observer.observe_message(&message);

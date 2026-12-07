@@ -258,6 +258,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     input.read_line(&mut next)?;
                     record(Path::new(&log), &serde_json::from_str::<Value>(&next)?)?;
                 }
+                if scenario == "cancel-error"
+                    && message
+                        .pointer("/params/prompt/0/text")
+                        .and_then(Value::as_str)
+                        == Some("wait")
+                {
+                    let mut next = String::new();
+                    input.read_line(&mut next)?;
+                    record(Path::new(&log), &serde_json::from_str::<Value>(&next)?)?;
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32800,"message":"Request cancelled"}}),
+                    )?;
+                    continue;
+                }
                 let text = message
                     .pointer("/params/prompt/0/text")
                     .and_then(Value::as_str)

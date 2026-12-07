@@ -2,25 +2,19 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, Weak};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentpools::{AgentBackend, AgentSession, CancellationToken, record_activity};
-use agentpools_transport::{ContainedChild, ProcessConfig, StderrTail, TransportError};
+use agentpools_transport::{ProcessConfig, SharedIncoming, SharedJsonProcess, TransportError};
 use serde_json::{Value, json};
 
 use crate::{
     AcpConfig, AcpError, AcpPrompt, AcpResponse, HostRequestHandler, TurnObserver,
-    negotiate_session_options, response_id, response_result,
+    negotiate_session_options, response_result,
 };
-
-type Incoming = Result<Value, String>;
 
 /// ACP backend that shares one stdio process across all sessions opened from
 /// clones of this backend. Each session still has its own ACP `sessionId`.
@@ -58,7 +52,7 @@ struct SharedManager {
 #[derive(Default)]
 struct ManagerState {
     signature: Option<ProcessSignature>,
-    process: Option<Arc<SharedProcess>>,
+    process: Option<SharedProcess>,
     supports_close: bool,
 }
 
@@ -110,7 +104,7 @@ impl SharedManager {
             if let Some(process) = &state.process
                 && process.is_alive()
             {
-                (Arc::clone(process), state.supports_close)
+                (process.clone(), state.supports_close)
             } else {
                 state.process = None;
                 let process = SharedProcess::spawn(config)?;
@@ -155,7 +149,7 @@ impl SharedManager {
                 }
                 state.signature = Some(signature);
                 state.supports_close = supports_close;
-                state.process = Some(Arc::clone(&process));
+                state.process = Some(process.clone());
                 (process, supports_close)
             }
         };
@@ -231,9 +225,9 @@ impl SharedManager {
 /// One session on a shared ACP process. Closing it only closes its ACP session;
 /// the shared process stays alive for the pool's other workers.
 pub struct SharedAcpSession {
-    process: Arc<SharedProcess>,
+    process: SharedProcess,
     session_id: String,
-    events: Receiver<Incoming>,
+    events: Receiver<SharedIncoming>,
     supports_close: bool,
     ephemeral: bool,
     handler: Option<Arc<dyn HostRequestHandler>>,
@@ -251,7 +245,7 @@ impl SharedAcpSession {
 
     /// Operating system process ID shared by this backend's sessions.
     pub fn process_id(&self) -> u32 {
-        self.process.process_id
+        self.process.process_id()
     }
 
     pub fn selected_model(&self) -> Option<&str> {
@@ -370,20 +364,33 @@ impl Drop for SharedAcpSession {
     }
 }
 
-struct SharedProcess {
-    stdin: Mutex<ChildStdin>,
-    child: Mutex<ContainedChild>,
-    stderr: StderrTail,
-    alive: AtomicBool,
-    next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, Sender<Incoming>>>,
-    sessions: Mutex<HashMap<String, Sender<Incoming>>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
-    process_id: u32,
+#[derive(Clone)]
+struct SharedProcess(Arc<SharedJsonProcess>);
+
+fn acp_route_key(message: &Value) -> Option<&str> {
+    message.pointer("/params/sessionId").and_then(Value::as_str)
+}
+
+fn acp_on_unrouted(process: &SharedJsonProcess, message: &Value) {
+    if let Some(id) = message.get("id") {
+        let _ = process.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": "unknown ACP session for agent request" }
+        }));
+    }
+}
+
+fn map_transport_error(err: TransportError) -> AcpError {
+    match err {
+        TransportError::Spawn(io) => AcpError::Spawn(io),
+        TransportError::Io(io) => AcpError::Io(io),
+        other => AcpError::Protocol(other.to_string()),
+    }
 }
 
 impl SharedProcess {
-    fn spawn(config: &AcpConfig) -> Result<Arc<Self>, AcpError> {
+    fn spawn(config: &AcpConfig) -> Result<Self, AcpError> {
         let mut process_config = ProcessConfig::new(&config.program, &config.cwd);
         process_config.args = config.args.iter().map(Into::into).collect();
         process_config.env = config
@@ -392,82 +399,36 @@ impl SharedProcess {
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
         process_config.inherit_stderr = config.inherit_stderr;
-        let mut child = ContainedChild::spawn(&process_config).map_err(|err| match err {
-            TransportError::Spawn(io) => AcpError::Spawn(io),
-            other => AcpError::Protocol(other.to_string()),
-        })?;
-        let stdin = child
-            .take_stdin()
-            .ok_or_else(|| AcpError::Protocol("agent process has no stdin pipe".into()))?;
-        let stdout = child
-            .take_stdout()
-            .ok_or_else(|| AcpError::Protocol("agent process has no stdout pipe".into()))?;
-        let process_id = child.process_id();
-        let stderr = child.stderr_tail_handle();
-        let process = Arc::new(Self {
-            stdin: Mutex::new(stdin),
-            child: Mutex::new(child),
-            stderr,
-            alive: AtomicBool::new(true),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
-            reader: Mutex::new(None),
-            process_id,
-        });
-        let weak = Arc::downgrade(&process);
-        let reader = thread::Builder::new()
-            .name("agentpools-acp-shared-reader".into())
-            .spawn(move || read_messages(stdout, weak))
-            .map_err(AcpError::Spawn)?;
-        *process
-            .reader
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(reader);
-        Ok(process)
+        let process = SharedJsonProcess::spawn(
+            &process_config,
+            "agentpools-acp-shared-reader",
+            acp_route_key,
+            Some(acp_on_unrouted),
+        )
+        .map_err(map_transport_error)?;
+        Ok(Self(process))
+    }
+
+    fn process_id(&self) -> u32 {
+        self.0.process_id()
     }
 
     fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Ok(mut child) = self.child.try_lock()
-            && !child.is_alive()
-        {
-            self.alive.store(false, Ordering::Release);
-            return false;
-        }
-        true
+        self.0.is_alive()
     }
 
-    fn register_session(&self, session_id: &str) -> Result<Receiver<Incoming>, AcpError> {
-        let (sender, receiver) = mpsc::channel();
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if sessions.contains_key(session_id) {
-            return Err(AcpError::Protocol(format!(
-                "Agent reused active sessionId {session_id}"
-            )));
-        }
-        sessions.insert(session_id.to_string(), sender);
-        Ok(receiver)
+    fn register_session(&self, session_id: &str) -> Result<Receiver<SharedIncoming>, AcpError> {
+        self.0
+            .register_session(session_id)
+            .map_err(map_transport_error)
     }
 
     fn unregister_session(&self, session_id: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(session_id);
+        self.0.unregister_session(session_id);
     }
 
     fn send(&self, message: &Value) -> Result<(), AcpError> {
-        let mut stdin = self.stdin.lock().unwrap_or_else(|error| error.into_inner());
-        serde_json::to_writer(&mut *stdin, message)
-            .map_err(|error| AcpError::Protocol(format!("ACP request encoding failed: {error}")))?;
-        stdin.write_all(b"\n").map_err(AcpError::Io)?;
-        stdin.flush().map_err(AcpError::Io)
+        self.0.send(message).map_err(map_transport_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,33 +438,22 @@ impl SharedProcess {
         params: Value,
         timeout: Duration,
         stage: &'static str,
-        events: Option<&Receiver<Incoming>>,
+        events: Option<&Receiver<SharedIncoming>>,
         handler: Option<&dyn HostRequestHandler>,
         cancel_context: Option<(&CancellationToken, &str, Duration)>,
         on_message: &mut dyn FnMut(&Value),
     ) -> Result<Value, AcpError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, response) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id, sender);
-        if let Err(error) = self.send(&json!({
+        let (id, pending) = self.0.begin_request();
+        self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
-        })) {
-            self.pending
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&id);
-            return Err(error);
-        }
+        }))?;
 
         let prompt_deadline = Instant::now() + timeout;
         let mut cancel_deadline = None;
-        let outcome = (|| loop {
+        loop {
             if let Some((cancellation, session_id, cancel_timeout)) = cancel_context
                 && cancellation.is_cancelled()
                 && cancel_deadline.is_none()
@@ -522,7 +472,7 @@ impl SharedProcess {
                 None if cancel_deadline.is_some() => return Err(AcpError::Cancelled),
                 None => return Err(AcpError::Timeout(stage)),
             };
-            match response.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            match pending.recv_timeout(remaining.min(Duration::from_millis(20))) {
                 Ok(Ok(message)) => {
                     drain_session_events(self, events, handler, on_message)?;
                     if cancel_deadline.is_some()
@@ -540,18 +490,13 @@ impl SharedProcess {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             drain_session_events(self, events, handler, on_message)?;
-        })();
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&id);
-        outcome
+        }
     }
 }
 
 fn drain_session_events(
     process: &SharedProcess,
-    events: Option<&Receiver<Incoming>>,
+    events: Option<&Receiver<SharedIncoming>>,
     handler: Option<&dyn HostRequestHandler>,
     on_message: &mut dyn FnMut(&Value),
 ) -> Result<(), AcpError> {
@@ -573,111 +518,6 @@ fn drain_session_events(
             Err(TryRecvError::Disconnected) => {
                 return Err(AcpError::Protocol("ACP session router closed".into()));
             }
-        }
-    }
-}
-
-impl Drop for SharedProcess {
-    fn drop(&mut self) {
-        let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
-        let reader = self
-            .reader
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        let _ = child.terminate(reader, Duration::from_millis(500));
-    }
-}
-
-fn read_messages(stdout: impl std::io::Read, process: Weak<SharedProcess>) {
-    let mut stdout = BufReader::new(stdout);
-    loop {
-        let mut line = String::new();
-        match stdout.read_line(&mut line) {
-            Ok(0) => {
-                if let Some(process) = process.upgrade() {
-                    process.fail_all("ACP stdout closed".into());
-                }
-                break;
-            }
-            Ok(_) if line.trim().is_empty() => continue,
-            Ok(_) => match serde_json::from_str::<Value>(&line) {
-                Ok(message) => {
-                    let Some(process) = process.upgrade() else {
-                        break;
-                    };
-                    process.dispatch(message);
-                }
-                Err(error) => {
-                    if let Some(process) = process.upgrade() {
-                        process.fail_all(format!("invalid ACP JSON: {error}"));
-                    }
-                    break;
-                }
-            },
-            Err(error) => {
-                if let Some(process) = process.upgrade() {
-                    process.fail_all(format!("ACP stdout read failed: {error}"));
-                }
-                break;
-            }
-        }
-    }
-}
-
-impl SharedProcess {
-    fn dispatch(&self, message: Value) {
-        if message.get("method").and_then(Value::as_str).is_some() {
-            let session_id = message.pointer("/params/sessionId").and_then(Value::as_str);
-            let sender = session_id.and_then(|session_id| {
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(session_id)
-                    .cloned()
-            });
-            if let Some(sender) = sender {
-                let _ = sender.send(Ok(message));
-            } else if let Some(id) = message.get("id") {
-                let _ = self.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": "unknown ACP session for agent request" }
-                }));
-            }
-        } else if let Some(id) = response_id(&message) {
-            let sender = self
-                .pending
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&id);
-            if let Some(sender) = sender {
-                let _ = sender.send(Ok(message));
-            }
-        }
-    }
-
-    fn fail_all(&self, error: String) {
-        self.alive.store(false, Ordering::Release);
-        let error = match self.stderr.snapshot_settled(Duration::from_millis(50)) {
-            Some(stderr) => format!("{error}; stderr: {stderr}"),
-            None => error,
-        };
-        let pending = std::mem::take(
-            &mut *self
-                .pending
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
-        for sender in pending.into_values() {
-            let _ = sender.send(Err(error.clone()));
-        }
-        let sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        for sender in sessions.values() {
-            let _ = sender.send(Err(error.clone()));
         }
     }
 }

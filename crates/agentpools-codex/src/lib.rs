@@ -41,8 +41,8 @@ pub struct CodexConfig {
     pub approval_policy: String,
     /// Sandbox mode for model-executed shell commands (`read-only` |
     /// `workspace-write` | `danger-full-access`, kebab-case). Absent means
-    /// the server default; textbook workers need `workspace-write` so the
-    /// file reader can write its audit log and rendered pages under cwd.
+    /// the server default (e.g. `workspace-write` when tools need to write
+    /// files under `cwd`).
     pub sandbox: Option<String>,
     /// If `true` (the default), permanently deletes the session from disk on
     /// close via `thread/delete`, preventing session accumulation.

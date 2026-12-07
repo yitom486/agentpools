@@ -1,22 +1,16 @@
 //! Multiplexed Codex app-server backend that shares one process across sessions.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, Weak};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentpools::{ActivitySink, AgentBackend, AgentSession, CancellationToken, record_activity};
-use agentpools_transport::{ContainedChild, ProcessConfig, StderrTail, TransportError};
+use agentpools_transport::{ProcessConfig, SharedIncoming, SharedJsonProcess};
 use serde_json::{Value, json};
 
 use crate::{CodexConfig, CodexError, CodexPrompt, CodexResponse};
-
-type Incoming = Result<Value, String>;
 
 /// Opt-in Codex backend that multiplexes independent sessions over a single
 /// `codex app-server` process. Each session owns its own `threadId`.
@@ -51,7 +45,7 @@ struct SharedCodexManager {
 #[derive(Default)]
 struct SharedManagerState {
     signature: Option<ProcessSignature>,
-    process: Option<Arc<SharedCodexProcess>>,
+    process: Option<SharedCodexProcess>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -92,12 +86,12 @@ impl SharedCodexManager {
             if let Some(process) = &state.process
                 && process.is_alive()
             {
-                Arc::clone(process)
+                process.clone()
             } else {
                 state.process = None;
                 let process = SharedCodexProcess::spawn(config)?;
                 state.signature = Some(signature);
-                state.process = Some(Arc::clone(&process));
+                state.process = Some(process.clone());
                 process
             }
         };
@@ -151,9 +145,9 @@ impl SharedCodexManager {
 /// Closing it deletes the thread (if `ephemeral: true`) and frees the `threadId`;
 /// the shared process stays alive for other workers.
 pub struct SharedCodexSession {
-    process: Arc<SharedCodexProcess>,
+    process: SharedCodexProcess,
     thread_id: String,
-    events: Receiver<Incoming>,
+    events: Receiver<SharedIncoming>,
     ephemeral: bool,
     prompt_timeout: Duration,
     close_timeout: Duration,
@@ -168,7 +162,7 @@ impl SharedCodexSession {
     }
 
     pub fn process_id(&self) -> u32 {
-        self.process.process_id
+        self.process.process_id()
     }
 }
 
@@ -317,20 +311,19 @@ impl Drop for SharedCodexSession {
     }
 }
 
-struct SharedCodexProcess {
-    stdin: Mutex<ChildStdin>,
-    child: Mutex<ContainedChild>,
-    stderr: StderrTail,
-    alive: AtomicBool,
-    next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, Sender<Incoming>>>,
-    sessions: Mutex<HashMap<String, Sender<Incoming>>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
-    process_id: u32,
+#[derive(Clone)]
+struct SharedCodexProcess(Arc<SharedJsonProcess>);
+
+fn codex_route_key(message: &Value) -> Option<&str> {
+    message
+        .pointer("/params/threadId")
+        .or_else(|| message.pointer("/params/turn/threadId"))
+        .or_else(|| message.pointer("/params/item/threadId"))
+        .and_then(Value::as_str)
 }
 
 impl SharedCodexProcess {
-    fn spawn(config: &CodexConfig) -> Result<Arc<Self>, CodexError> {
+    fn spawn(config: &CodexConfig) -> Result<Self, CodexError> {
         let mut process_config = ProcessConfig::new(&config.program, &config.cwd);
         process_config.args = config.args.iter().map(Into::into).collect();
         process_config.env = config
@@ -340,38 +333,13 @@ impl SharedCodexProcess {
             .collect();
         process_config.inherit_stderr = config.inherit_stderr;
 
-        let mut child = ContainedChild::spawn(&process_config).map_err(|err| match err {
-            TransportError::Spawn(io) => CodexError::Spawn(io),
-            other => CodexError::Protocol(other.to_string()),
-        })?;
-        let stdin = child
-            .take_stdin()
-            .ok_or_else(|| CodexError::Protocol("child has no stdin pipe".into()))?;
-        let stdout = child
-            .take_stdout()
-            .ok_or_else(|| CodexError::Protocol("child has no stdout pipe".into()))?;
-
-        let process_id = child.process_id();
-        let stderr = child.stderr_tail_handle();
-        let process = Arc::new(Self {
-            stdin: Mutex::new(stdin),
-            child: Mutex::new(child),
-            stderr,
-            alive: AtomicBool::new(true),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
-            reader: Mutex::new(None),
-            process_id,
-        });
-
-        let weak = Arc::downgrade(&process);
-        let reader = thread::Builder::new()
-            .name("agentpools-codex-shared-reader".into())
-            .spawn(move || read_messages(stdout, weak))
-            .map_err(CodexError::Spawn)?;
-
-        *process.reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+        let inner = SharedJsonProcess::spawn(
+            &process_config,
+            "agentpools-codex-shared-reader",
+            codex_route_key,
+            None,
+        )?;
+        let process = Self(inner);
 
         // Perform initialization
         let _ = process.call(
@@ -391,44 +359,24 @@ impl SharedCodexProcess {
         Ok(process)
     }
 
-    fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Ok(mut child) = self.child.try_lock()
-            && !child.is_alive()
-        {
-            self.alive.store(false, Ordering::Release);
-            return false;
-        }
-        true
+    fn process_id(&self) -> u32 {
+        self.0.process_id()
     }
 
-    fn register_session(&self, thread_id: &str) -> Result<Receiver<Incoming>, CodexError> {
-        let (sender, receiver) = mpsc::channel();
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if sessions.contains_key(thread_id) {
-            return Err(CodexError::Protocol(format!(
-                "Codex reused active threadId {thread_id}"
-            )));
-        }
-        sessions.insert(thread_id.to_string(), sender);
-        Ok(receiver)
+    fn is_alive(&self) -> bool {
+        self.0.is_alive()
+    }
+
+    fn register_session(&self, thread_id: &str) -> Result<Receiver<SharedIncoming>, CodexError> {
+        self.0.register_session(thread_id).map_err(CodexError::from)
     }
 
     fn unregister_session(&self, thread_id: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(thread_id);
+        self.0.unregister_session(thread_id);
     }
 
     fn send(&self, message: &Value) -> Result<(), CodexError> {
-        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        serde_json::to_writer(&mut *stdin, message)
-            .map_err(|e| CodexError::Protocol(format!("Codex request encoding failed: {e}")))?;
-        stdin.write_all(b"\n").map_err(CodexError::Io)?;
-        stdin.flush().map_err(CodexError::Io)
+        self.0.send(message).map_err(CodexError::from)
     }
 
     fn call(
@@ -438,26 +386,14 @@ impl SharedCodexProcess {
         timeout: Duration,
         stage: &'static str,
     ) -> Result<Value, CodexError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, response) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, sender);
-
-        if let Err(error) = self.send(&json!({
+        let (id, pending) = self.0.begin_request();
+        self.send(&json!({
             "id": id,
             "method": method,
             "params": params
-        })) {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            return Err(error);
-        }
+        }))?;
 
-        match response.recv_timeout(timeout) {
+        match pending.recv_timeout(timeout) {
             Ok(Ok(message)) => {
                 if let Some(error) = message.get("error") {
                     let msg = error
@@ -469,114 +405,9 @@ impl SharedCodexProcess {
                 Ok(message.get("result").cloned().unwrap_or(Value::Null))
             }
             Ok(Err(err)) => Err(CodexError::Protocol(err)),
-            Err(RecvTimeoutError::Timeout) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                Err(CodexError::Timeout(stage))
-            }
+            Err(RecvTimeoutError::Timeout) => Err(CodexError::Timeout(stage)),
             Err(RecvTimeoutError::Disconnected) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
                 Err(CodexError::Protocol("Codex router disconnected".into()))
-            }
-        }
-    }
-
-    fn dispatch(&self, message: Value) {
-        if message.get("method").and_then(Value::as_str).is_some() {
-            let thread_id = message
-                .pointer("/params/threadId")
-                .or_else(|| message.pointer("/params/turn/threadId"))
-                .or_else(|| message.pointer("/params/item/threadId"))
-                .and_then(Value::as_str);
-
-            let sender = thread_id.and_then(|tid| {
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(tid)
-                    .cloned()
-            });
-
-            if let Some(sender) = sender {
-                let _ = sender.send(Ok(message));
-            }
-            return;
-        }
-
-        if let Some(id) = message.get("id").and_then(Value::as_u64) {
-            let sender = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            if let Some(sender) = sender {
-                let _ = sender.send(Ok(message));
-            }
-        }
-    }
-
-    fn fail_all(&self, error: String) {
-        self.alive.store(false, Ordering::Release);
-        let error = match self.stderr.snapshot_settled(Duration::from_millis(50)) {
-            Some(stderr) => format!("{error}; stderr: {stderr}"),
-            None => error,
-        };
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, sender) in pending.drain() {
-            let _ = sender.send(Err(error.clone()));
-        }
-
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, sender) in sessions.drain() {
-            let _ = sender.send(Err(error.clone()));
-        }
-    }
-}
-
-impl Drop for SharedCodexProcess {
-    fn drop(&mut self) {
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        let reader = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let _ = child.terminate(reader, Duration::from_millis(500));
-    }
-}
-
-fn read_messages(stdout: impl std::io::Read, process: Weak<SharedCodexProcess>) {
-    let mut stdout = BufReader::new(stdout);
-    loop {
-        let mut line = String::new();
-        match stdout.read_line(&mut line) {
-            Ok(0) => {
-                if let Some(process) = process.upgrade() {
-                    process.fail_all("Codex stdout closed".into());
-                }
-                break;
-            }
-            Ok(_) if line.trim().is_empty() => continue,
-            Ok(_) => match serde_json::from_str::<Value>(&line) {
-                Ok(message) => {
-                    let Some(process) = process.upgrade() else {
-                        break;
-                    };
-                    process.dispatch(message);
-                }
-                Err(error) => {
-                    if let Some(process) = process.upgrade() {
-                        process.fail_all(format!("invalid Codex JSON: {error}"));
-                    }
-                    break;
-                }
-            },
-            Err(error) => {
-                if let Some(process) = process.upgrade() {
-                    process.fail_all(format!("Codex stdout read failed: {error}"));
-                }
-                break;
             }
         }
     }

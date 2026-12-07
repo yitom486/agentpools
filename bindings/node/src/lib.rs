@@ -91,7 +91,7 @@ impl Drop for NativeAgentPool {
         if let Some(mut pool) = pool {
             let _ = std::thread::Builder::new()
                 .name("agentpools-node-finalize".into())
-                .spawn(move || drop(pool.shutdown(ShutdownMode::CancelPending)));
+                .spawn(move || drop(pool.shutdown(ShutdownMode::Force)));
         }
     }
 }
@@ -149,6 +149,12 @@ impl NativeSessionLease {
     #[napi]
     pub fn ask(&self, prompt_json: String) -> Result<AsyncTask<AskLeaseTask>> {
         let mut prompt = parse_prompt(&prompt_json)?;
+        let lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| Error::from_reason("session lease is not ready, busy, or finished"))?;
         let sink = activity_sink();
         prompt.activity = Some(sink.clone());
         if let Ok(mut slot) = self.activity.lock() {
@@ -158,12 +164,6 @@ impl NativeSessionLease {
         if let Ok(mut slot) = self.ask_cancellation.lock() {
             *slot = Some(ask_token.clone());
         }
-        let lease = self
-            .lease
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .ok_or_else(|| Error::from_reason("session lease is not ready, busy, or finished"))?;
         Ok(AsyncTask::new(AskLeaseTask {
             lease: Some(lease),
             storage: Arc::clone(&self.lease),

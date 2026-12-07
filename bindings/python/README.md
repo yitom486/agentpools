@@ -79,6 +79,9 @@ async with await pool.acquire() as lease:
     while needs_fix(res["text"]):
         # 依然在原会话中根据反馈调整
         res = await lease.ask("密码校验规则不符合要求，请调整后重新输出。")
+
+    # 支持通过 drain_events() 查看轮次心跳事件，或通过 lease.cancel() 中断活跃请求
+    events = lease.drain_events()
 ```
 
 ---

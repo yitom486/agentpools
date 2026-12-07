@@ -63,6 +63,9 @@ flowchart LR
 - **`lease.ask(prompt)`**：
   - 在当前独占会话上执行一轮请求，返回 `{ text: string, stopReason: string }`。
   - 同一个 lease 可以多次调用 `ask()`，历史上下文自动保留。
+- **`lease.cancel()` / `lease.drainEvents()`（Python: `drain_events()`）**：
+  - `cancel()` 向正在执行的底层会话发送协议级取消指令（空闲时调用为安全空操作；Python 中取消 `ask()` 协程任务也会自动触发底层取消）。
+  - `drainEvents()` / `drain_events()` 非阻塞地取出当前轮次积累的活动心跳（`turn_started`、`activity`、`turn_ended`、`cancelled`），用于长时间调用的存活检测。
 - **`lease.finish()`**：
   - 显式归还 Worker。归还前该 Worker 处于独占锁定状态，其它并发排队任务绝不插队。
   - Python 中通过 `async with lease:` 自动隐式调用 `finish()`。
