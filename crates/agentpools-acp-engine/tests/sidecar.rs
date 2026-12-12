@@ -518,3 +518,78 @@ fn shared_backend_recovers_once_when_sidecar_returns_not_connected() {
     let _ = std::fs::remove_file(flag_path);
     let _ = std::fs::remove_file(log_path);
 }
+
+#[test]
+fn code_mode_accepts_boolean_or_string_and_serializes_protocol_literal() {
+    let cwd = std::env::current_dir().unwrap();
+    let log_path = temp_log("code-mode");
+    let options: AcpEnginePoolOptions = serde_json::from_value(json!({
+        "apiVersion": 1,
+        "maxQueued": 4,
+        "agents": [
+            {
+                "program": mock_bin(),
+                "cwd": cwd,
+                "engineRuntime": "pi-native",
+                "codeMode": true,
+                "env": { "AGENTPOOLS_MOCK_LOG": log_path }
+            },
+            {
+                "program": mock_bin(),
+                "cwd": cwd,
+                "engineRuntime": "pi-native",
+                "codeMode": "off",
+                "env": { "AGENTPOOLS_MOCK_LOG": log_path }
+            },
+            {
+                "program": mock_bin(),
+                "cwd": cwd,
+                "engineRuntime": "pi-native",
+                "codeMode": "on",
+                "env": { "AGENTPOOLS_MOCK_LOG": log_path }
+            }
+        ]
+    }))
+    .unwrap();
+    let mut pool = options.build().unwrap();
+    for idx in 0..3 {
+        let mut worker = pool.acquire_to(idx).unwrap();
+        assert_eq!(
+            worker.ask(AcpEnginePrompt::text("hi")).unwrap().text,
+            "eng:hi"
+        );
+        worker.finish().unwrap();
+    }
+    assert!(pool.shutdown(ShutdownMode::Drain).close_errors.is_empty());
+
+    let entries = read_log(&log_path);
+    let modes: Vec<Option<String>> = entries
+        .iter()
+        .filter(|e| e["method"] == "session/open")
+        .map(|e| {
+            e.pointer("/params/codeMode")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        vec![
+            Some("on".to_owned()),
+            Some("off".to_owned()),
+            Some("on".to_owned()),
+        ]
+    );
+
+    let invalid: Result<AcpEnginePoolOptions, _> = serde_json::from_value(json!({
+        "apiVersion": 1,
+        "agents": [{
+            "program": mock_bin(),
+            "cwd": cwd,
+            "codeMode": "invalid"
+        }]
+    }));
+    assert!(invalid.is_err());
+
+    let _ = std::fs::remove_file(log_path);
+}

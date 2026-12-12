@@ -54,6 +54,7 @@ jobs:
       - name: Build mock agents and runtimes
         run: |
           cargo build -p agentpools-acp --features test-support --bin agentpools-acp-mock-agent --locked
+          cargo build -p agentpools-acp-engine --bin agentpools-acp-engine-mock --locked
           cargo build -p agentpools-runtime --bin mock_runtime --locked
       - name: Build native addon
         working-directory: bindings/node
@@ -109,6 +110,7 @@ jobs:
       - name: Build mock agents and runtimes
         run: |
           cargo build -p agentpools-acp --features test-support --bin agentpools-acp-mock-agent --locked
+          cargo build -p agentpools-acp-engine --bin agentpools-acp-engine-mock --locked
           cargo build -p agentpools-runtime --bin mock_runtime --locked
       - name: Install built wheel
         run: python -m pip install --no-deps bindings/python/dist/*.whl

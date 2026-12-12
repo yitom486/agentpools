@@ -182,7 +182,7 @@ export interface AcpEngineAgentOptions {
   trustedMcpTools?: Array<{ serverName: string; tools: '*' | string[] }> | null
   resumeSessionId?: string | null
   restorePolicy?: 'restore-or-create' | 'restore-only' | null
-  codeMode?: boolean | null
+  codeMode?: boolean | 'on' | 'off' | null
   suppressReplayUpdates?: boolean | null
   nativeOptions?: Record<string, unknown> | null
   model?: string | null

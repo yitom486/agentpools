@@ -84,7 +84,7 @@ pub struct AcpEngineAgentOptions {
     pub resume_session_id: Option<String>,
     #[serde(default)]
     pub restore_policy: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_code_mode")]
     pub code_mode: Option<bool>,
     #[serde(default)]
     pub suppress_replay_updates: Option<bool>,
@@ -318,4 +318,25 @@ fn default_close_timeout_ms() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn deserialize_code_mode<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(flag)),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "on" => Ok(Some(true)),
+            "off" => Ok(Some(false)),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid codeMode {other:?}; expected boolean, \"on\", or \"off\""
+            ))),
+        },
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid codeMode {other}; expected boolean, \"on\", or \"off\""
+        ))),
+    }
 }

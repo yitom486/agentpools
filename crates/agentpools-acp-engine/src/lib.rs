@@ -84,7 +84,7 @@ pub struct AcpEngineConfig {
     pub resume_session_id: Option<String>,
     /// Optional restore policy (`"restore-or-create"` | `"restore-only"`).
     pub restore_policy: Option<String>,
-    /// Optional codeMode flag passed to `session/open.codeMode`.
+    /// Optional codeMode flag passed to `session/open.codeMode` (`true` -> `"on"`, `false` -> `"off"`).
     pub code_mode: Option<bool>,
     /// Optional suppressReplayUpdates flag passed to `session/open.suppressReplayUpdates`.
     pub suppress_replay_updates: Option<bool>,
@@ -857,7 +857,10 @@ pub(crate) fn build_session_open_params(config: &AcpEngineConfig) -> Value {
         map.insert("restorePolicy".into(), json!(policy));
     }
     if let Some(code_mode) = config.code_mode {
-        map.insert("codeMode".into(), json!(code_mode));
+        map.insert(
+            "codeMode".into(),
+            json!(if code_mode { "on" } else { "off" }),
+        );
     }
     if let Some(suppress) = config.suppress_replay_updates {
         map.insert("suppressReplayUpdates".into(), json!(suppress));
