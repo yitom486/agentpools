@@ -49,6 +49,10 @@ impl AgentBackend for SharedAcpEngineBackend {
     type Error = AcpEngineError;
     type Session = SharedAcpEngineSession;
 
+    fn allows_fresh_session(&self, config: &Self::Config) -> bool {
+        config.resume_session_id.is_none()
+    }
+
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
         self.manager.open(config, None)
     }
@@ -608,11 +612,11 @@ impl SharedProcess {
             match pending.try_recv() {
                 Ok(Ok(message)) => {
                     drain_session_events(self, events, auto_approve, handler, on_message)?;
-                    if cancel_deadline.is_some()
-                        || cancel_context
-                            .is_some_and(|(cancellation, _, _)| cancellation.is_cancelled())
-                    {
-                        return Err(AcpEngineError::Cancelled);
+                    if let Some((token, _, _)) = cancel_context {
+                        return super::prompt_result(
+                            &message,
+                            cancel_deadline.is_some() || token.is_cancelled(),
+                        );
                     }
                     return response_result(&message);
                 }
@@ -628,7 +632,7 @@ impl SharedProcess {
             let deadline = cancel_deadline.unwrap_or(deadline_limit);
             let remaining = match deadline.checked_duration_since(Instant::now()) {
                 Some(remaining) => remaining,
-                None if cancel_deadline.is_some() => return Err(AcpEngineError::Cancelled),
+                None if cancel_deadline.is_some() => return Err(AcpEngineError::CancelUnconfirmed),
                 None => return Err(AcpEngineError::Timeout(stage)),
             };
             signal.wait_timeout_since(seen, remaining);

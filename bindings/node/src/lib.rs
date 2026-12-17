@@ -36,6 +36,18 @@ impl NativeAgentPool {
     }
 
     #[napi]
+    pub fn request_fresh_lease(&self, agent_index: Option<u32>) -> Result<NativeSessionLease> {
+        let pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+        let pool = pool
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("agent pool is closed"))?;
+        let handle = pool
+            .request_fresh_lease(agent_index.map(|i| i as usize))
+            .map_err(|error| Error::from_reason(error.to_string()))?;
+        Ok(NativeSessionLease::new(handle))
+    }
+
+    #[napi]
     pub fn status_json(&self) -> Result<String> {
         let pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
         let Some(pool) = pool.as_ref() else {

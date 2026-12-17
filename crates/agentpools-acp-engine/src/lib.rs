@@ -248,9 +248,14 @@ pub enum AcpEngineError {
     Spawn(io::Error),
     Io(io::Error),
     Protocol(String),
-    Remote { code: i64, message: String },
+    Remote {
+        code: i64,
+        message: String,
+    },
     Timeout(&'static str),
     Cancelled,
+    /// The prompt never confirmed a cancelled stop reason. Do not reuse or replay it.
+    CancelUnconfirmed,
     NoOutput,
 }
 
@@ -266,6 +271,7 @@ impl fmt::Display for AcpEngineError {
             Self::Remote { code, message } => write!(f, "acp-engine error {code}: {message}"),
             Self::Timeout(stage) => write!(f, "acp-engine {stage} timed out"),
             Self::Cancelled => write!(f, "acp-engine prompt cancelled"),
+            Self::CancelUnconfirmed => write!(f, "acp-engine cancellation unconfirmed"),
             Self::NoOutput => write!(f, "acp-engine returned no text"),
         }
     }
@@ -365,6 +371,10 @@ impl AgentBackend for AcpEngineBackend {
     type Response = AcpEngineResponse;
     type Error = AcpEngineError;
     type Session = AcpEngineSession;
+
+    fn allows_fresh_session(&self, config: &Self::Config) -> bool {
+        config.resume_session_id.is_none()
+    }
 
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
         AcpEngineSession::open_with_cancellation(config, None)
@@ -624,18 +634,19 @@ impl AgentSession<AcpEnginePrompt, AcpEngineResponse, AcpEngineError> for AcpEng
                 Ok(message) => message,
                 Err(AcpEngineError::Cancelled) if cancel_deadline.is_none() => continue,
                 Err(AcpEngineError::Timeout(_)) if cancel_deadline.is_some() => {
-                    observer.record_cancelled();
-                    return Err(AcpEngineError::Cancelled);
+                    return Err(AcpEngineError::CancelUnconfirmed);
                 }
                 Err(error) => return Err(error),
             };
             if response_id(&message) == Some(id) {
-                if cancel_deadline.is_some() || cancellation.is_cancelled() {
+                let result = prompt_result(
+                    &message,
+                    cancel_deadline.is_some() || cancellation.is_cancelled(),
+                );
+                if matches!(result, Err(AcpEngineError::Cancelled)) {
                     observer.record_cancelled();
-                    return Err(AcpEngineError::Cancelled);
                 }
-                let result = response_result(&message)?;
-                return observer.into_response(&result);
+                return observer.into_response(&result?);
             }
             observer.observe_message(&message);
             self.handle_side_message(&message)?;
@@ -904,6 +915,23 @@ pub(crate) fn build_prompt_params(
 
 fn response_id(message: &Value) -> Option<u64> {
     message.get("id").and_then(Value::as_u64)
+}
+
+// The cancel RPC acknowledges delivery. Only the original prompt can confirm termination.
+fn prompt_result(message: &Value, cancelling: bool) -> Result<Value, AcpEngineError> {
+    let result = response_result(message)?;
+    let stop = result
+        .get("result")
+        .unwrap_or(&result)
+        .get("stopReason")
+        .and_then(Value::as_str);
+    if stop == Some("cancelled") {
+        Err(AcpEngineError::Cancelled)
+    } else if cancelling {
+        Err(AcpEngineError::CancelUnconfirmed)
+    } else {
+        Ok(result)
+    }
 }
 
 pub(crate) fn response_result(message: &Value) -> Result<Value, AcpEngineError> {

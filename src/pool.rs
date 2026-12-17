@@ -50,6 +50,7 @@ pub struct PoolStatus {
 }
 
 struct LeaseRequest<B: AgentBackend> {
+    fresh: bool,
     target: Option<usize>,
     cancellation: CancellationToken,
     result: SlotSender<Result<LeaseReady<B>, AcquireError<B::Error>>>,
@@ -171,7 +172,7 @@ impl<B: AgentBackend> AgentPool<B> {
     /// Queue an exclusive reservation without blocking the caller. This is
     /// useful for async runtimes and language bindings that wait elsewhere.
     pub fn request_lease(&self) -> Result<LeaseHandle<B>, AcquireError<B::Error>> {
-        self.request_lease_routed(None)
+        self.request_lease_routed(None, false)
     }
 
     /// Like `request_lease`, but reserve a chosen worker.
@@ -179,12 +180,22 @@ impl<B: AgentBackend> AgentPool<B> {
         &self,
         agent_index: usize,
     ) -> Result<LeaseHandle<B>, AcquireError<B::Error>> {
-        self.request_lease_routed(Some(agent_index))
+        self.request_lease_routed(Some(agent_index), false)
+    }
+
+    /// Start without cached context and discard the session on release, including Drop.
+    /// The same exclusive lease still supports multiple turns for this task.
+    pub fn request_fresh_lease(
+        &self,
+        target: Option<usize>,
+    ) -> Result<LeaseHandle<B>, AcquireError<B::Error>> {
+        self.request_lease_routed(target, true)
     }
 
     fn request_lease_routed(
         &self,
         target: Option<usize>,
+        fresh: bool,
     ) -> Result<LeaseHandle<B>, AcquireError<B::Error>> {
         let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.closed {
@@ -200,6 +211,7 @@ impl<B: AgentBackend> AgentPool<B> {
         let (sender, result) = oneshot_slot();
         queue.jobs.push_back(LeaseRequest {
             target,
+            fresh,
             cancellation: cancellation.clone(),
             result: sender,
         });
@@ -291,10 +303,16 @@ fn worker<B: AgentBackend>(
             }
         };
         let Some(work) = work else { break };
-        let release_ack = run_lease(&shared, &agent, &mut session, index, work);
+        let mut discard = false;
+        let release_ack = run_lease(&shared, &agent, &mut session, index, work, &mut discard);
+        let close_error = if discard {
+            session.take().and_then(|mut s| s.close().err())
+        } else {
+            None
+        };
         shared.active.fetch_sub(1, Ordering::AcqRel);
         if let Some(ack) = release_ack {
-            ack.send(());
+            ack.send(close_error);
         }
     }
     session.and_then(|mut session| session.close().err())
@@ -306,10 +324,24 @@ fn run_lease<B: AgentBackend>(
     session: &mut Option<B::Session>,
     index: usize,
     request: LeaseRequest<B>,
-) -> Option<SlotSender<()>> {
+    discard: &mut bool,
+) -> Option<SlotSender<Option<B::Error>>> {
     if shared.force_token.is_cancelled() || request.cancellation.is_cancelled() {
         request.result.send(Err(AcquireError::Cancelled));
         return None;
+    }
+    if request.fresh {
+        if !agent.backend.allows_fresh_session(&agent.session_config) {
+            request.result.send(Err(AcquireError::ResumeConfigured));
+            return None;
+        }
+        *discard = true;
+        if let Some(mut previous) = session.take()
+            && let Err(error) = previous.close()
+        {
+            request.result.send(Err(AcquireError::Close(error)));
+            return None;
+        }
     }
     if session.is_none() {
         let (open_cancel, _regs) = child_linked(&[&shared.force_token, &request.cancellation]);
@@ -419,9 +451,7 @@ fn run_lease<B: AgentBackend>(
             }
             LeaseCommand::Release { reset, completed } => {
                 receiver.close();
-                if reset && let Some(mut s) = session.take() {
-                    let _ = s.close();
-                }
+                *discard |= reset;
                 return completed;
             }
         }

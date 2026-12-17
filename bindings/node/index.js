@@ -22,7 +22,9 @@ function loadNative() {
     if (require('node:fs').existsSync(binary)) return require(binary)
   }
   try {
-    return require(`agentpools-${suffix}`)
+    // Standalone Bun can resolve the manifest but not a package whose main is a .node file.
+    const manifest = require.resolve(`agentpools-${suffix}/package.json`)
+    return require(path.join(path.dirname(manifest), `agentpools.${suffix}.node`))
   } catch (error) {
     if (!error || error.code !== 'MODULE_NOT_FOUND') throw error
   }
@@ -136,10 +138,77 @@ class AgentPool {
       throw new TypeError('pool options must be an object')
     }
     this._native = native.createPool(JSON.stringify(options))
+    this._capacity = options.agents.length
+    this._reserved = 0
   }
 
   async acquire(agentIndex) {
-    const nativeLease = this._native.requestLease(agentIndex)
+    return this._ready(this._native.requestLease(agentIndex))
+  }
+
+  async acquireFresh(agentIndex) {
+    return this._ready(this._native.requestFreshLease(agentIndex))
+  }
+
+  async askFreshBatch(prompts, { concurrency = 1, signal } = {}) {
+    if (!Array.isArray(prompts)) throw new TypeError('prompts must be an array')
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > this._capacity) {
+      throw new RangeError('concurrency must be within the pool size')
+    }
+    if (signal != null && !(signal instanceof AbortSignal)) throw new TypeError('invalid AbortSignal')
+    const results = Array.from(prompts, () => ({ status: 'not_started' }))
+    if (signal?.aborted || !prompts.length) return results
+    const width = Math.min(concurrency, prompts.length)
+    // Do not saturate the Node worker pool with requests waiting for other batches.
+    if (this._reserved + width > this._capacity) throw new Error('insufficient batch capacity')
+    const inputs = Array.from(prompts, encodePrompt)
+    const pending = new Set()
+    const stop = () => { for (const lease of pending) lease.cancel() }
+    let cursor = 0
+    const worker = async () => {
+      while (!signal?.aborted && cursor < inputs.length) {
+        const index = cursor++
+        let lease
+        let ready = false
+        try {
+          lease = this._native.requestFreshLease()
+          pending.add(lease)
+          await lease.ready()
+          ready = true
+          if (signal?.aborted) return
+          // Submit immediately so abort cannot fall between a JS queue and the native ask.
+          const value = JSON.parse(await lease.ask(inputs[index]))
+          if (signal?.aborted) throw new Error('batch aborted before reply delivery, cancellation unconfirmed')
+          results[index] = { status: 'fulfilled', value }
+        } catch (reason) {
+          if (!ready && signal?.aborted) results[index] = { status: 'not_started', reason }
+          else results[index] = { status: 'rejected', reason }
+        } finally {
+          pending.delete(lease)
+          if (ready) {
+            try {
+              await lease.finish(false)
+            } catch (error) {
+              const previous = results[index].reason
+              const reason = previous ? new AggregateError([previous, error], 'ask and release failed') : error
+              results[index] = { status: 'rejected', reason }
+            }
+          }
+        }
+      }
+    }
+    signal?.addEventListener('abort', stop, { once: true })
+    this._reserved += width
+    try {
+      await Promise.all(Array.from({ length: width }, worker))
+      return results
+    } finally {
+      this._reserved -= width
+      signal?.removeEventListener('abort', stop)
+    }
+  }
+
+  async _ready(nativeLease) {
     try {
       const selectedAgent = await nativeLease.ready()
       return new SessionLease(nativeLease, selectedAgent)

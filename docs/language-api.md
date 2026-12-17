@@ -80,3 +80,29 @@ Rust 内部发生的错误在抛给高级语言时做统一映射：
 - **`AcquireError`** → 排队超限（超过 `maxQueued`）或队列已关闭，抛出资源占满异常。
 - **`Remote` 错误** → Agent 远端错误（如 429 限流），此时调用方可捕获并在同一个 `lease` 上直接调用 `ask` 重试。
 - **致命 I/O / 崩溃** → 抛出底层异常，Worker 会在下次调用时自动重建新会话。
+
+## Per-task session isolation (0.2.0)
+
+Use a fresh lease for each unrelated learner, document, or blind evaluation. The worker closes any cached session before opening one for the task. Multiple calls on that lease retain context. Release discards the session even if the next caller requests a normal lease. Shared-process mode can still share a transport. Session isolation does not sandbox a shared filesystem or credentials.
+
+| API | Acquire | Explicit cleanup |
+| --- | --- | --- |
+| Rust | `pool.request_fresh_lease(None)?.wait()?` | `lease.finish()?` |
+| Node | `await pool.acquireFresh()` | `await lease.finish()` in a finally block |
+| Python | `async with await pool.acquire(fresh=True) as lease` | Context exit |
+
+Use an explicit release to observe close errors. The acpEngine backend rejects a fresh lease with a configured resumeSessionId. A custom backend that always restores a fixed conversation must override allows_fresh_session. Regular leases retain their existing warm-session behavior.
+
+After a running acpEngine prompt receives a cancel request, only its own cancelled stop reason confirms cancellation. An acknowledgement by itself, a normal completion racing cancellation, or expiration of the cancellation wait cannot certify that state. Check CancelUnconfirmed, transport failures and close errors before deciding whether a task can be retried. Do not replay writes. The pool evicts the session on these errors. This does not guarantee that an external service stopped working.
+
+### Bounded single-turn imports in Node (0.2.0)
+
+Use a dedicated pool with identical workers and the same permissions. Keep multiple turns, repairs and tool submissions for a chapter on an explicit fresh lease instead.
+
+```js
+const results = await pool.askFreshBatch(prompts, { concurrency: 2, signal })
+```
+
+The default concurrency is one. Each call reserves up to the requested number of workers, capped by the number of prompts. Concurrent batches that exceed the pool size fail before dispatch. Keep inputs small since encoding takes a snapshot of the prompts. Do not mix unrelated backends or pinned conversations in this pool.
+
+Each prompt gets a separate fresh lease. The returned array follows input order. A fulfilled result contains the engine response and still requires application validation. A rejected result retains the error, including uncertain cancellation or cleanup failure. A not_started result means no prompt was submitted for this item. It may include an acquisition error. Aborting stops new work and requests cancellation only for this batch. Already finished work remains visible. No result is automatically retried. The caller owns pool shutdown.

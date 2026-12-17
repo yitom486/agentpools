@@ -30,12 +30,15 @@ impl PyAgentPool {
         })
     }
 
-    fn request_lease(&self, agent_index: Option<u32>) -> PyResult<PyLeaseRequest> {
+    #[pyo3(signature = (agent_index=None, *, fresh=false))]
+    fn request_lease(&self, agent_index: Option<u32>, fresh: bool) -> PyResult<PyLeaseRequest> {
         let pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
         let pool = pool
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("agent pool is closed"))?;
-        let handle = if let Some(index) = agent_index {
+        let handle = if fresh {
+            pool.request_fresh_lease(agent_index.map(|i| i as usize))
+        } else if let Some(index) = agent_index {
             pool.request_lease_to(index as usize)
         } else {
             pool.request_lease()

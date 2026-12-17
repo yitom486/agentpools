@@ -198,7 +198,7 @@ pub(crate) enum LeaseCommand<B: AgentBackend> {
     },
     Release {
         reset: bool,
-        completed: Option<SlotSender<()>>,
+        completed: Option<SlotSender<Option<B::Error>>>,
     },
 }
 
@@ -317,36 +317,36 @@ impl<B: AgentBackend> SessionLease<B> {
             .send(LeaseCommand::Reset { completed: sender })
             .map_err(|()| AcquireError::WorkerStopped)?;
         match completed.wait() {
-            Some(Some(err)) => Err(AcquireError::Open(err)),
+            Some(Some(err)) => Err(AcquireError::Close(err)),
             Some(None) => Ok(()),
             None => Err(AcquireError::WorkerStopped),
         }
     }
 
     /// Release the worker and wait until it becomes available to the queue.
-    pub fn finish(mut self) -> Result<(), AcquireError<B::Error>> {
-        let commands = self.commands.take().ok_or(AcquireError::WorkerStopped)?;
-        let (sender, completed) = oneshot_slot();
-        commands
-            .send(LeaseCommand::Release {
-                reset: false,
-                completed: Some(sender),
-            })
-            .map_err(|()| AcquireError::WorkerStopped)?;
-        completed.wait().ok_or(AcquireError::WorkerStopped)
+    pub fn finish(self) -> Result<(), AcquireError<B::Error>> {
+        self.release(false)
     }
 
-    /// Release the worker and reset its cached session before returning it to the queue.
-    pub fn finish_and_reset(mut self) -> Result<(), AcquireError<B::Error>> {
+    /// Release and discard the session. Return any error from the close operation.
+    pub fn finish_and_reset(self) -> Result<(), AcquireError<B::Error>> {
+        self.release(true)
+    }
+
+    fn release(mut self, reset: bool) -> Result<(), AcquireError<B::Error>> {
         let commands = self.commands.take().ok_or(AcquireError::WorkerStopped)?;
         let (sender, completed) = oneshot_slot();
         commands
             .send(LeaseCommand::Release {
-                reset: true,
+                reset,
                 completed: Some(sender),
             })
             .map_err(|()| AcquireError::WorkerStopped)?;
-        completed.wait().ok_or(AcquireError::WorkerStopped)
+        match completed.wait() {
+            Some(Some(error)) => Err(AcquireError::Close(error)),
+            Some(None) => Ok(()),
+            None => Err(AcquireError::WorkerStopped),
+        }
     }
 }
 

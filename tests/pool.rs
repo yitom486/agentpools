@@ -16,6 +16,7 @@ struct SessionConfig {
 struct State {
     opens: AtomicUsize,
     closes: AtomicUsize,
+    close_fault: std::sync::atomic::AtomicBool,
     active: AtomicUsize,
     max_active: AtomicUsize,
     configs: Mutex<Vec<(usize, SessionConfig)>>,
@@ -107,6 +108,9 @@ impl AgentSession<Request, (u32, usize), &'static str> for Session {
 
     fn close(&mut self) -> Result<(), &'static str> {
         self.state.closes.fetch_add(1, Ordering::SeqCst);
+        if self.state.close_fault.swap(false, Ordering::SeqCst) {
+            return Err("close failed");
+        }
         Ok(())
     }
 
@@ -409,5 +413,66 @@ fn lease_handle_cancel_wakes_immediately() {
     assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
 
     busy.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+}
+
+#[test]
+fn reset_release_reports_close_failure_and_discards_session() {
+    let state = Arc::new(State::default());
+    let mut pool = pool(&state, 1, 2);
+    let mut lease = pool.acquire().unwrap();
+    let old = lease.ask(Request::simple(1)).unwrap().1;
+    state.close_fault.store(true, Ordering::SeqCst);
+    let error = lease.finish_and_reset().unwrap_err();
+    assert!(error.to_string().contains("close failed"));
+    let mut next = pool.acquire().unwrap();
+    assert_ne!(old, next.ask(Request::simple(2)).unwrap().1);
+    next.finish().unwrap();
+    pool.shutdown(ShutdownMode::Drain);
+}
+
+#[test]
+fn fresh_lease_isolates_both_boundaries_even_on_drop() {
+    for explicit in [false, true] {
+        let state = Arc::new(State::default());
+        let mut pool = pool(&state, 1, 3);
+        let mut previous = pool.acquire().unwrap();
+        let a = previous.ask(Request::simple(1)).unwrap().1;
+        previous.finish().unwrap();
+        let mut private = pool.request_fresh_lease(Some(0)).unwrap().wait().unwrap();
+        let b = private.ask(Request::simple(2)).unwrap().1;
+        assert_ne!(a, b);
+        assert_eq!(private.ask(Request::simple(3)).unwrap().1, b);
+        let next = pool.request_lease().unwrap();
+        if explicit {
+            private.finish().unwrap();
+        } else {
+            drop(private);
+        }
+        let mut next = next.wait().unwrap();
+        assert_ne!(next.ask(Request::simple(4)).unwrap().1, b);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 2);
+        next.finish().unwrap();
+        pool.shutdown(ShutdownMode::Drain);
+    }
+}
+
+#[test]
+fn fresh_lease_propagates_close_errors_at_each_boundary() {
+    let state = Arc::new(State::default());
+    let mut pool = pool(&state, 1, 2);
+    pool.acquire().unwrap().finish().unwrap();
+    state.close_fault.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        pool.request_fresh_lease(None).unwrap().wait(),
+        Err(AcquireError::Close("close failed"))
+    ));
+    let lease = pool.request_fresh_lease(None).unwrap().wait().unwrap();
+    state.close_fault.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        lease.finish(),
+        Err(AcquireError::Close("close failed"))
+    ));
+    assert_eq!(pool.status().active, 0);
     pool.shutdown(ShutdownMode::Drain);
 }

@@ -184,3 +184,165 @@ test(
     }
   },
 )
+
+test('fresh leases reuse a turn context only inside one import', { skip: !fs.existsSync(mockEngine) }, async (t) => {
+  const dir = makeTmpDir('agentpools-node-fresh-')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const log = path.join(dir, 'fresh.log')
+  const pool = new AgentPool({
+    apiVersion: 2,
+    agents: [{ runtime: 'acpEngine', program: mockEngine, cwd: dir, engineRuntime: 'codex-native',
+      env: { AGENTPOOLS_MOCK_LOG: log } }],
+  })
+  try {
+    const warm = await pool.acquire()
+    await warm.finish()
+    const first = await pool.acquireFresh(0)
+    try {
+      await first.ask('chapter')
+      await first.ask('review')
+    } finally { await first.finish() }
+    const next = await pool.acquire()
+    await next.finish()
+    assert.equal(readLog(log).filter(e => e.method === 'session/open').length, 3)
+  } finally { await pool.close({ force: true }) }
+})
+
+function importPool(t, count) {
+  const dir = makeTmpDir('agentpools-batch-')
+  const log = path.join(dir, 'requests.log')
+  const agents = Array.from({ length: count }, () => ({
+    runtime: 'acpEngine', program: mockEngine, cwd: dir, engineRuntime: 'codex-native',
+    env: { AGENTPOOLS_MOCK_LOG: log },
+  }))
+  const pool = new AgentPool({ apiVersion: 2, agents, maxQueued: 4 })
+  t.after(async () => {
+    try {
+      const report = await pool.close({ force: true })
+      assert.deepEqual(report.closeErrors, [])
+      assert.equal(report.panickedWorkers, 0)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  return { pool, entries: method => fs.existsSync(log) ? readLog(log).filter(e => e.method === method) : [] }
+}
+
+async function until(predicate) {
+  const end = Date.now() + 2500
+  while (!predicate()) {
+    assert.ok(Date.now() < end, 'condition timed out')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+const batchOptions = { skip: !fs.existsSync(mockEngine), timeout: 8500 }
+
+test('bounded imports preserve order, isolate pages and keep the pool usable', batchOptions, async t => {
+  const { pool, entries } = importPool(t, 2)
+  await assert.rejects(pool.askFreshBatch(['x'], { concurrency: 0 }), RangeError)
+  const pages = ['sleep:160:chapter', {
+    content: [{ type: 'text', text: 'exam' }, { type: 'image', mimeType: 'image/png', data: 'QUJD' }],
+  }, 'check']
+  const results = await pool.askFreshBatch(pages, { concurrency: 2 })
+  assert.deepEqual(results.map(r => r.value?.text), ['eng:chapter', 'eng:exam+blocks=1', 'eng:check'])
+  assert.equal(entries('session/open').length, 3)
+  assert.equal(new Set(entries('session/prompt').map(e => e.params.sessionId)).size, 3)
+  assert.equal(pool.status().active, 0)
+})
+
+test('stop an import while waiting without cancelling the holder', batchOptions, async t => {
+  const { pool, entries } = importPool(t, 1)
+  const holder = await pool.acquire()
+  try {
+    const c = new AbortController()
+    const batch = pool.askFreshBatch(['a', 'b'], { signal: c.signal })
+    await until(() => pool.status().queued === 1)
+    c.abort()
+    assert.deepEqual((await batch).map(r => r.status), ['not_started', 'not_started'])
+    assert.equal((await holder.ask('kept')).text, 'eng:kept')
+    assert.equal(entries('session/prompt').length, 1)
+  } finally { await holder.finish() }
+})
+
+test('abort one batch, propagate unconfirmed stop and leave unrelated work intact', batchOptions, async t => {
+  const { pool, entries } = importPool(t, 2)
+  const c = new AbortController()
+  const batch = pool.askFreshBatch(['wait:late-success', 'unsent'], { signal: c.signal })
+  const neighbor = pool.askFreshBatch(['sleep:200:exam'])
+  await until(() => entries('session/prompt').length === 2)
+  c.abort()
+  const [uncertain, skipped] = await batch
+  assert.equal(uncertain.status, 'rejected')
+  assert.match(uncertain.reason.message, /unconfirmed/)
+  assert.equal(skipped.status, 'not_started')
+  assert.equal((await neighbor)[0].value.text, 'eng:exam')
+  assert.equal(entries('session/cancel').length, 1)
+  assert.equal(entries('session/prompt').length, 2)
+  assert.equal(pool.status().active, 0)
+  assert.equal((await pool.askFreshBatch(['next']))[0].value.text, 'eng:next')
+  assert.equal(entries('session/open').length, 3)
+})
+
+test('reject excess work before dispatch and stop a batch with two active workers', batchOptions, async t => {
+  const { pool, entries } = importPool(t, 2)
+  const c = new AbortController()
+  const request = pool.askFreshBatch(['wait:one', 'wait:two', 'unused'], { signal: c.signal, concurrency: 2 })
+  await until(() => entries('session/prompt').length === 2)
+  await assert.rejects(pool.askFreshBatch(['overload']), /capacity/)
+  c.abort()
+  const results = await request
+  assert.deepEqual(results.map(r => r.status), ['rejected', 'rejected', 'not_started'])
+  for (const item of results.slice(0, 2)) assert.match(item.reason.message, /cancelled/)
+  assert.equal(entries('session/cancel').length, 2)
+  assert.deepEqual(await pool.askFreshBatch(['unused'], { signal: c.signal }), [{ status: 'not_started' }])
+  assert.equal(entries('session/prompt').length, 2)
+  assert.equal(pool.status().active, 0)
+  assert.equal((await pool.askFreshBatch(['after']))[0].value.text, 'eng:after')
+})
+
+test('a shared engine exit rejects both imports without replay and permits a new session', { timeout: 15000 }, async t => {
+  const dir = makeTmpDir('agentpools-engine-exit-')
+  const log = path.join(dir, 'prompts')
+  // Exit only this fixture, after both prompts were received and before either has replied.
+  const fixture = path.join(dir, 'engine.cjs')
+  fs.writeFileSync(fixture, `
+    const fs = require('node:fs')
+    let session = 0
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line)
+      let result = { success: true }
+      if (method === 'client/connect') result.initResponse = {
+        protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } }
+      }
+      if (method === 'session/open') result.sessionId = 'session-' + (++session)
+      if (method === 'session/prompt') {
+        fs.appendFileSync('prompts', 'x')
+        const count = fs.statSync('prompts').size
+        if (count === 1) return
+        if (count === 2) process.exit(23)
+        const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } }
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update',
+          params: { sessionId: params.sessionId, update } }) + '\\n')
+        result = { result: { stopReason: 'end_turn' } }
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+    })
+  `)
+  const agent = { runtime: 'acpEngine', program: process.execPath, args: [fixture], cwd: dir,
+    engineRuntime: 'codex-native', timeouts: { promptMs: 5000, closeMs: 1500 } }
+  const pool = new AgentPool({ apiVersion: 2, agents: [agent, agent] })
+  try {
+    const result = await pool.askFreshBatch(['chapter', 'exam'], { concurrency: 2 })
+    assert.deepEqual(result.map(r => r.status), ['rejected', 'rejected'])
+    assert.equal(fs.readFileSync(log, 'utf8'), 'xx')
+    assert.equal(pool.status().active, 0)
+    const [next] = await pool.askFreshBatch(['new task'])
+    assert.equal(next.status, 'fulfilled')
+    assert.equal(next.value.stopReason, 'end_turn')
+    assert.equal(next.value.text, 'recovered')
+    assert.equal(fs.readFileSync(log, 'utf8'), 'xxx')
+  } finally {
+    try { await pool.close({ force: true }) }
+    finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  }
+})

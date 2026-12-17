@@ -110,9 +110,21 @@ export class SessionLease {
   finish(options?: { reset?: boolean }): Promise<void>
 }
 
+export type FreshBatchResult =
+  | { status: 'not_started'; reason?: unknown }
+  | { status: 'fulfilled'; value: AgentResponse }
+  | { status: 'rejected'; reason: unknown }
+
 export class AgentPool {
   constructor(options: AcpPoolOptions | MultiRuntimePoolOptions)
   acquire(agentIndex?: number): Promise<SessionLease>
+  /** Open a fresh worker session. Discard it on finish, preserving turns within the lease. */
+  acquireFresh(agentIndex?: number): Promise<SessionLease>
+  /** Run independent, single-turn prompts on fresh leases in a dedicated pool. */
+  askFreshBatch(prompts: readonly (string | AgentPrompt)[], options?: {
+    concurrency?: number
+    signal?: AbortSignal
+  }): Promise<FreshBatchResult[]>
   status(): PoolStatus
   close(options?: { drain?: boolean; force?: boolean }): Promise<ShutdownReport>
 }

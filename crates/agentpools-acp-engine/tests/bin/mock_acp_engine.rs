@@ -149,10 +149,18 @@ fn handle_prompt(
         drop(cancelled);
         state.cancels.lock().unwrap().remove(&session_id);
         if was_cancelled {
+            if text == "wait:ack-only" {
+                return;
+            }
+            let stop = if text == "wait:late-success" {
+                "end_turn"
+            } else {
+                "cancelled"
+            };
             emit(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "result": { "stopReason": "cancelled" } }
+                "result": { "result": { "stopReason": stop } }
             }));
             return;
         }

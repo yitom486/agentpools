@@ -118,8 +118,8 @@ class AgentPool:
         encoded = json.dumps(dict(options), ensure_ascii=False, separators=(",", ":"))
         self._native = _NativeAgentPool(encoded)
 
-    async def acquire(self, agent_index: Optional[int] = None) -> SessionLease:
-        pending = self._native.request_lease(agent_index)
+    async def acquire(self, agent_index: Optional[int] = None, *, fresh: bool = False) -> SessionLease:
+        pending = self._native.request_lease(agent_index, fresh=True) if fresh else self._native.request_lease(agent_index)
         try:
             native = await asyncio.to_thread(pending.wait)
         except asyncio.CancelledError:

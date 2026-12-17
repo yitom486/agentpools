@@ -340,6 +340,15 @@ impl AgentBackend for RuntimeBackend {
     type Error = RuntimeError;
     type Session = RuntimeSession;
 
+    fn allows_fresh_session(&self, config: &Self::Config) -> bool {
+        match config {
+            RuntimeConfig::AcpEngine(cfg) | RuntimeConfig::SharedAcpEngine(_, cfg) => {
+                cfg.resume_session_id.is_none()
+            }
+            _ => true,
+        }
+    }
+
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error> {
         self.open_impl(config, None)
     }

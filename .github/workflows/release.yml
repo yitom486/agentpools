@@ -71,6 +71,19 @@ jobs:
           done
           npm pack --pack-destination ./dist
           test "$(find dist -maxdepth 1 -name '*.tgz' | wc -l)" -eq 6
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Verify installed Linux packages with Node and compiled Bun
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          work=$(mktemp -d)
+          npm install --prefix "$work" --offline --ignore-scripts --no-audit --no-fund \
+            "./dist/agentpools-$RELEASE_VERSION.tgz" "./dist/agentpools-linux-x64-gnu-$RELEASE_VERSION.tgz"
+          node smoke-installed.cjs "$work/node_modules/agentpools"
+          bun build --compile smoke-installed.cjs --outfile "$work/smoke"
+          "$work/smoke" "$work/node_modules/agentpools"
       - uses: actions/upload-artifact@v7
         with:
           name: release-npm
@@ -100,7 +113,6 @@ jobs:
 
   publish-cargo:
     if: inputs.publish
-    continue-on-error: true
     needs: [preflight, stage-npm, stage-python]
     runs-on: ubuntu-24.04
     environment: crates-io
@@ -210,7 +222,6 @@ jobs:
 
   publish-pypi:
     if: inputs.publish
-    continue-on-error: true
     needs: stage-python
     runs-on: ubuntu-24.04
     environment: pypi

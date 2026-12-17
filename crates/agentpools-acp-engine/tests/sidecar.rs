@@ -456,7 +456,16 @@ fn streaming_activity_multimodal_blocks_and_mid_turn_cancel_work() {
     rx2.close();
     let err = pending2.wait().unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(matches!(err, TaskError::Run { .. }), "got {err:?}");
+    assert!(
+        matches!(
+            err,
+            TaskError::Run {
+                source: agentpools_acp_engine::AcpEngineError::Cancelled,
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
     assert_eq!(
         lease.ask(AcpEnginePrompt::text("after")).unwrap().text,
         "eng:after"
@@ -592,4 +601,90 @@ fn code_mode_accepts_boolean_or_string_and_serializes_protocol_literal() {
     assert!(invalid.is_err());
 
     let _ = std::fs::remove_file(log_path);
+}
+
+fn verify_cancel<B>(mut pool: AgentPool<B>, mode: &str)
+where
+    B: agentpools::AgentBackend<
+            Request = AcpEnginePrompt,
+            Response = agentpools_acp_engine::AcpEngineResponse,
+            Error = agentpools_acp_engine::AcpEngineError,
+        >,
+{
+    let mut a = pool.acquire_to(0).unwrap();
+    let mut b = pool.acquire_to(1).unwrap();
+    let token = CancellationToken::default();
+    let (tx, rx) = stream_channel_with_cancellation(64, token.clone());
+    let pending = a
+        .start_ask_with_cancellation(
+            AcpEnginePrompt::text(format!("wait:{mode}")).with_stream(tx),
+            token.clone(),
+        )
+        .unwrap();
+    let first = rx.recv().unwrap();
+    assert_eq!(first.kind, "turn_started");
+    token.cancel();
+    assert_eq!(
+        b.ask(AcpEnginePrompt::text("neighbor")).unwrap().text,
+        "eng:neighbor"
+    );
+    let err = pending.wait().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TaskError::Run {
+                source: agentpools_acp_engine::AcpEngineError::CancelUnconfirmed,
+                ..
+            }
+        ),
+        "unexpected outcome {err:?}"
+    );
+    while let Some(event) = rx.recv() {
+        assert_ne!(event.kind, "cancelled");
+    }
+    assert_eq!(
+        a.ask(AcpEnginePrompt::text("retry")).unwrap().text,
+        "eng:retry"
+    );
+    assert_eq!(
+        b.ask(AcpEnginePrompt::text("other")).unwrap().text,
+        "eng:other"
+    );
+    a.finish_and_reset().unwrap();
+    b.finish_and_reset().unwrap();
+    assert!(pool.shutdown(ShutdownMode::Drain).close_errors.is_empty());
+}
+
+fn cancel_options() -> AcpEnginePoolOptions {
+    let cfg = json!({"program": mock_bin(), "cwd": std::env::current_dir().unwrap(),
+        "engineRuntime": "codex-native", "timeouts": {"closeMs": 250}});
+    serde_json::from_value(json!({"apiVersion":1,"maxQueued":8,"agents":[cfg,cfg]})).unwrap()
+}
+
+#[test]
+fn shared_cancel_ack_alone_cannot_confirm_stop() {
+    verify_cancel(cancel_options().build().unwrap(), "ack-only");
+}
+
+#[test]
+fn standalone_cancel_ack_alone_cannot_confirm_stop() {
+    verify_cancel(cancel_options().build_standalone().unwrap(), "ack-only");
+}
+
+#[test]
+fn ordinary_completion_after_cancel_is_not_a_stop_confirmation() {
+    verify_cancel(cancel_options().build().unwrap(), "late-success");
+    verify_cancel(cancel_options().build_standalone().unwrap(), "late-success");
+}
+
+#[test]
+fn fresh_lease_rejects_saved_session() {
+    let mut options = cancel_options();
+    options.agents[0].resume_session_id = Some("prior".into());
+    let mut pool = options.build().unwrap();
+    assert!(matches!(
+        pool.request_fresh_lease(Some(0)).unwrap().wait(),
+        Err(agentpools::AcquireError::ResumeConfigured)
+    ));
+    pool.shutdown(ShutdownMode::Drain);
 }

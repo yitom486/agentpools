@@ -33,6 +33,11 @@ pub trait AgentBackend: Send + Sync + 'static {
     type Error: Send + 'static;
     type Session: AgentSession<Self::Request, Self::Response, Self::Error> + 'static;
 
+    /// False when opening another session would resume the same saved conversation.
+    fn allows_fresh_session(&self, _config: &Self::Config) -> bool {
+        true
+    }
+
     fn open(&self, config: &Self::Config) -> Result<Self::Session, Self::Error>;
 
     /// Opens a session while observing cooperative cancellation when supported.

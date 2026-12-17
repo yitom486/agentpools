@@ -46,12 +46,12 @@ python scripts/check_release_versions.py 0.1.0
 
 ---
 
-## 3. 发布顺序与原子性保证
+## 3. 发布顺序与失败处理
 
-由于跨包依赖与多个包管理器的特点，正式发布严格按以下顺序执行：
+三个渠道按各自的构建依赖独立执行。任何渠道失败都会让工作流报告失败，已发布的包仍然有效。重试前先逐项核对注册表中同版本的产物，避免重复发布。npm 装配后先在 Linux x64 离线安装两个 tarball，分别由 Node 和独立编译的 Bun 加载扩展。
 1. **Rust Crate 发布**：严格遵循拓扑依赖顺序发布全部 6 个 crate：
    - ① 首先发布无内部依赖的底座 `agentpools` 和 `agentpools-transport`；
    - ② 等待 crates.io 索引生效（自动重试轮询 `cargo info`）后，发布中层适配器 `agentpools-acp`、`agentpools-acp-engine` 和 `agentpools-codex`；
    - ③ 等待 crates.io 索引生效后，发布最上层的全功能门面 `agentpools-runtime`。
-2. **npm 多平台发布**：先发布 5 个平台特定的二进制原生扩展包（`@agentpools/win32-x64-msvc`、`linux-x64-gnu`、`linux-arm64-gnu`、`darwin-x64`、`darwin-arm64`），最后发布作为入口的根包 `agentpools`；
+2. **npm 多平台发布**：先发布 5 个平台特定的二进制原生扩展包（`agentpools-win32-x64-msvc`、`linux-x64-gnu`、`linux-arm64-gnu`、`darwin-x64`、`darwin-arm64`），最后发布作为入口的根包 `agentpools`；
 3. **PyPI 包发布**：基于 PyO3 `abi3-py39` 上传 5 个跨平台编译原生 Wheel，并附带 1 个通用的 sdist 源码包，全面覆盖所有主流平台与 Python 3.9+ 环境。

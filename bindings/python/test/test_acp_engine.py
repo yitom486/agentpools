@@ -31,6 +31,20 @@ def read_log(log_path: Path) -> list[dict]:
     "build agentpools-acp-engine-mock before running integration tests",
 )
 class AcpEngineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "fresh.log"
+            async with AgentPool({
+                "apiVersion": 2,
+                "agents": [{"runtime": "acpEngine", "program": str(MOCK_ENGINE), "cwd": tmp,
+                            "engineRuntime": "codex-native", "env": {"AGENTPOOLS_MOCK_LOG": str(log)}}],
+            }) as pool:
+                for fresh in (False, True, False):
+                    async with await pool.acquire(fresh=fresh) as lease:
+                        await lease.ask("first")
+                        await lease.ask("second")
+            self.assertEqual(sum(e["method"] == "session/open" for e in read_log(log)), 3)
+
     async def test_default_shared_process_parallel_and_explicit_multiprocess(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared_log = Path(tmp) / "shared.log"
